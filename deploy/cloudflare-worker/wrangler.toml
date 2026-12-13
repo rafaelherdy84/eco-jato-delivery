@@ -1,0 +1,23 @@
+name = "ecojato-proxy"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Troque pela URL pública gerada no Railway após o deploy (sem barra no final)
+UPSTREAM_ORIGIN = "https://eco-jato-web-production.up.railway.app"
+
+[[routes]]
+pattern = "iavitrini.com.br/ecojato"
+zone_name = "iavitrini.com.br"
+
+[[routes]]
+pattern = "iavitrini.com.br/ecojato/*"
+zone_name = "iavitrini.com.br"
+
+[[routes]]
+pattern = "www.iavitrini.com.br/ecojato"
+zone_name = "iavitrini.com.br"
+
+[[routes]]
+pattern = "www.iavitrini.com.br/ecojato/*"
+zone_name = "iavitrini.com.br"

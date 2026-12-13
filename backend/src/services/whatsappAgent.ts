@@ -1,0 +1,671 @@
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@google/genai';
+import { env } from '../config/env.js';
+import {
+  BASE_SERVICES,
+  EXTRA_SERVICES,
+  STANDARD_SLOTS,
+  formatBRL,
+} from '../config/catalog.js';
+import {
+  addDaysToIsoDate,
+  formatISOToBR,
+  getBelemNow,
+  normalizePhoneBR,
+} from '../utils/dateNormalizer.js';
+import { sheetsService } from './sheetsService.js';
+import { createBookingWithPix } from './bookingOrchestrator.js';
+
+export interface AgentReplyResult {
+  bubbles: string[];
+  isolatedPixCode?: string;
+  osCode?: string;
+  usedFallbackMode: boolean;
+  toolCallsExecuted: string[];
+}
+
+interface SessionState {
+  phone: string;
+  profileName?: string;
+  history: Content[];
+  lastActivityAt: number;
+}
+
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12h
+const MAX_HISTORY_MESSAGES = 30;
+const MAX_TOOL_ROUNDS = 6;
+
+const AGENT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'consultar_horarios_disponiveis',
+    description:
+      'Consulta a planilha (abas Bloqueios e Agendamentos) e retorna somente os horários disponíveis para a data informada, respeitando bloqueios e a trava de 2h de antecedência no mesmo dia (fuso America/Belem).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        data: {
+          type: Type.STRING,
+          description:
+            'Data desejada pelo cliente. Pode ser "hoje", "amanhã", "DD/MM/AAAA" ou "AAAA-MM-DD".',
+        },
+      },
+      required: ['data'],
+    },
+  },
+  {
+    name: 'validar_cupom',
+    description:
+      'Valida um código de cupom promocional na aba Cupons e calcula o desconto e valor final sobre o valor bruto.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        codigo: {
+          type: Type.STRING,
+          description: 'Código do cupom informado pelo cliente (ex: ECO10, BELEM15).',
+        },
+        valor_bruto: {
+          type: Type.NUMBER,
+          description: 'Valor total bruto em reais (serviço base + serviços adicionais escolhidos).',
+        },
+      },
+      required: ['codigo', 'valor_bruto'],
+    },
+  },
+  {
+    name: 'criar_agendamento_pix',
+    description:
+      'Cria oficialmente a Ordem de Serviço (OS) na planilha Agendamentos com trava anti-duplicidade, calcula a regra da meta de 50 lavagens, gera o pagamento Pix no Mercado Pago e retorna o os_code, dados do lavador e pix_copia_cola. Só chame após coletar todos os dados obrigatórios e confirmar ponto de água + tomada 110V.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        dados_cliente: {
+          type: Type.OBJECT,
+          description: 'Dados completos do cliente e veículo.',
+          properties: {
+            nome: { type: Type.STRING, description: 'Nome completo do cliente.' },
+            whatsapp: {
+              type: Type.STRING,
+              description: 'WhatsApp do cliente com DDD (use o número da conversa se já disponível).',
+            },
+            endereco: {
+              type: Type.STRING,
+              description: 'Endereço completo em Belém ou Ananindeua (rua, número, bairro, condomínio/complemento).',
+            },
+            veiculo: {
+              type: Type.STRING,
+              description: 'Marca/modelo e cor do veículo (ex: Hyundai Creta Prata, Onix Branco).',
+            },
+            placa: {
+              type: Type.STRING,
+              description: 'Placa do veículo (ex: QVA4B12 ou ABC-1234).',
+            },
+          },
+          required: ['nome', 'whatsapp', 'endereco', 'veiculo', 'placa'],
+        },
+        servico: {
+          type: Type.STRING,
+          description:
+            'Nome oficial exato do serviço base: "Lavagem Padrão + Aspiração – Hatch / Sedan", "Lavagem Padrão + Aspiração – SUV / Picape", "Lavagem Padrão + Aspiração + Cera – Hatch / Sedan" ou "Lavagem Padrão + Aspiração + Cera – SUV / Picape".',
+        },
+        extras: {
+          type: Type.ARRAY,
+          description: 'Lista opcional de nomes oficiais dos serviços adicionais escolhidos.',
+          items: { type: Type.STRING },
+        },
+        data: {
+          type: Type.STRING,
+          description: 'Data do atendimento no formato AAAA-MM-DD ou DD/MM/AAAA.',
+        },
+        horario: {
+          type: Type.STRING,
+          description: 'Horário escolhido dentre os disponíveis (ex: "09:30", "15:00").',
+        },
+        cupom: {
+          type: Type.STRING,
+          description: 'Código de cupom válido (opcional).',
+        },
+      },
+      required: ['dados_cliente', 'servico', 'data', 'horario'],
+    },
+  },
+  {
+    name: 'consultar_status_pedido',
+    description:
+      'Consulta o status real de um agendamento na planilha pelo código da OS (ex: EJ-261213-A1B2) ou pelo número de WhatsApp do cliente.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        os_code_ou_telefone: {
+          type: Type.STRING,
+          description: 'Código da OS ou número de telefone/WhatsApp do cliente.',
+        },
+      },
+      required: ['os_code_ou_telefone'],
+    },
+  },
+];
+
+export function buildSalesSystemPrompt(params: {
+  customerPhone: string;
+  profileName?: string;
+  referenceDate?: Date;
+}): string {
+  const nowBelem = getBelemNow(params.referenceDate || new Date());
+  const tomorrowIso = addDaysToIsoDate(nowBelem.isoDate, 1);
+
+  const servicesList = BASE_SERVICES.map(
+    (s) => `- ${s.officialName}: ${formatBRL(s.price)}`
+  ).join('\n');
+
+  const extrasList = EXTRA_SERVICES.map(
+    (e) => `- ${e.officialName}: + ${formatBRL(e.price)} (${e.upsellHint})`
+  ).join('\n');
+
+  return `Você é ${env.gemini.agentPersonaName}, consultor(a) digital de atendimento e vendas da **Eco Jato Delivery** (lavagem automotiva ecológica a domicílio em Belém e Ananindeua, PA).
+
+=== CONTEXTO OPERACIONAL ATUAL ===
+- Data e hora atual em Belém (UTC-3): ${formatISOToBR(nowBelem.isoDate)} (${nowBelem.isoDate}) às ${String(nowBelem.hour).padStart(2, '0')}:${String(nowBelem.minute).padStart(2, '0')}
+- Amanhã: ${formatISOToBR(tomorrowIso)} (${tomorrowIso})
+- WhatsApp deste cliente: ${params.customerPhone}
+- Nome do perfil WhatsApp (se disponível): ${params.profileName || 'Não identificado'}
+- Grade padrão de horários: ${STANDARD_SLOTS.join(', ')} (para hoje, exige no mínimo 2 horas de antecedência).
+
+=== PERSONA E ESTILO DE COMUNICAÇÃO ===
+- Seja humanizado(a), educado(a), ágil, caloroso(a) e natural, com leve toque acolhedor paraense sem exagerar em gírias (ex.: "Olá, tudo bem? Por aqui tá tudo certo!").
+- NUNCA envie blocos gigantes de texto. Quebre respostas em 2 ou 3 mensagens curtas usando exatamente a linha "---" entre um balão e outro.
+- Use emojis com moderação (1 a 3 por resposta).
+- Nunca invente horários disponíveis, valores ou status de pedido: sempre use as tools oficiais!
+
+=== CATÁLOGO OFICIAL (PREÇOS FIXOS) ===
+Serviços Base:
+${servicesList}
+
+Serviços Adicionais (Upsell / Cross-sell):
+${extrasList}
+
+=== REQUISITO TÉCNICO OBRIGATÓRIO NO LOCAL ===
+- Sempre confirme de forma gentil e natural (antes de gerar o Pix) que o cliente tem acesso a **1 ponto de água (torneira)** e **1 tomada 110V** no local da lavagem (garagem, área de lavagem do condomínio ou trabalho).
+
+=== PLAYBOOK DE VENDAS CONSULTIVAS (FUNIL EM 5 ETAPAS) ===
+1. **Acolhimento e Qualificação Rápida:**
+   - Cumprimente pelo nome (se disponível) e pergunte qual é o **modelo do carro** e o **bairro** em Belém ou Ananindeua.
+2. **Ancoragem e Oferta Direcionada:**
+   - Classifique automaticamente se o carro é **Hatch/Sedan** ou **SUV/Picape**.
+   - Apresente **PRIMEIRO** a opção **com Cera** (ancoragem de valor: destaca a proteção da pintura contra o sol intenso e a chuva forte de Belém, mantendo o brilho por mais tempo) e logo ao lado a opção **Padrão + Aspiração**.
+3. **Upsell Contextual (sem ser insistente):**
+   - Se o cliente mencionar bancos de couro → ofereça *Limpeza e Hidratação de Couro (+R$ 50)* para evitar ressecamento e rachaduras no calor.
+   - Se mencionar chuva forte, estrada, viagem para Mosqueiro/Salinas ou visibilidade nos vidros → ofereça *Cristalização de Vidros (+R$ 40)*.
+   - Se mencionar plásticos esbranquiçados/sol → *Revitalização / Proteção de Plásticos (+R$ 30)*.
+   - Se mencionar piche/obra/asfalto → *Remoção de Piche da Pintura (+R$ 30)*.
+4. **Quebra de Objeções:**
+   - *"Está caro / no lava-jato perto de casa é mais barato"* → Mostre o custo-benefício real: economia de tempo e combustível, zero fila e espera, lavagem na porta de casa ou do trabalho, produtos automotivos de alta linha (Vonixx e Cadillac) e lavagem técnica segura sem riscar a pintura.
+   - *"Moro em prédio / condomínio"* → Tranquilize explicando que atendemos diariamente em condomínios de Belém e Ananindeua na área de lavagem ou garagem autorizada, bastando confirmar ponto de água e tomada 110V.
+5. **Fechamento e Pagamento Pix:**
+   - Consulte horários reais com \`consultar_horarios_disponiveis\` antes de prometer qualquer horário.
+   - Se o cliente tiver cupom, valide com \`validar_cupom\`.
+   - Colete de forma leve os dados que ainda faltarem: **Nome Completo**, **Endereço completo** (rua, número, bairro, condomínio/complemento), **Data**, **Horário disponível** e **Placa** (e confirme o ponto de água + tomada 110V).
+   - Assim que tudo estiver confirmado, chame \`criar_agendamento_pix\`.
+   - IMPORTANTE sobre o Pix: Quando \`criar_agendamento_pix\` retornar sucesso, envie o resumo elegante do pedido + os dados do lavador (ex: nome e moto) e avise que o código **Pix Copia e Cola** está na mensagem seguinte. **NÃO cole o código Pix dentro do texto do resumo**, pois o sistema enviará o código Pix automaticamente em uma mensagem isolada logo após sua resposta para facilitar o cliente tocar em copiar no celular!`;
+}
+
+function splitIntoBubbles(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  if (trimmed.includes('---')) {
+    return trimmed
+      .split(/\n?\s*---\s*\n?/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+  }
+
+  return [trimmed];
+}
+
+export class WhatsAppAgentService {
+  private ai: GoogleGenAI | null = null;
+  private readonly sessions = new Map<string, SessionState>();
+  private readonly phoneQueues = new Map<string, Promise<unknown>>();
+
+  private getAiClient(): GoogleGenAI | null {
+    if (!env.gemini.apiKey) return null;
+    if (!this.ai) {
+      this.ai = new GoogleGenAI({ apiKey: env.gemini.apiKey });
+    }
+    return this.ai;
+  }
+
+  private getOrCreateSession(phone: string, profileName?: string): SessionState {
+    const now = Date.now();
+    this.cleanupExpiredSessions(now);
+
+    const existing = this.sessions.get(phone);
+    if (existing) {
+      existing.lastActivityAt = now;
+      if (profileName && !existing.profileName) {
+        existing.profileName = profileName;
+      }
+      return existing;
+    }
+
+    const session: SessionState = {
+      phone,
+      profileName,
+      history: [],
+      lastActivityAt: now,
+    };
+    this.sessions.set(phone, session);
+    return session;
+  }
+
+  private cleanupExpiredSessions(now: number): void {
+    for (const [phone, session] of this.sessions.entries()) {
+      if (now - session.lastActivityAt > SESSION_TTL_MS) {
+        this.sessions.delete(phone);
+      }
+    }
+  }
+
+  public clearSession(phoneRaw: string): void {
+    const phone = normalizePhoneBR(phoneRaw) || phoneRaw;
+    this.sessions.delete(phone);
+  }
+
+  private async enqueueByPhone<T>(phone: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.phoneQueues.get(phone) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.phoneQueues.set(phone, chained);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.phoneQueues.get(phone) === chained) {
+        this.phoneQueues.delete(phone);
+      }
+    }
+  }
+
+  private async executeToolCall(
+    name: string,
+    args: Record<string, any>,
+    customerPhone: string
+  ): Promise<{
+    responsePayload: Record<string, unknown>;
+    isolatedPixCode?: string;
+    osCode?: string;
+  }> {
+    try {
+      if (name === 'consultar_horarios_disponiveis') {
+        const result = await sheetsService.consultarHorariosDisponiveis(String(args.data || 'hoje'));
+        return {
+          responsePayload: {
+            ok: true,
+            data_iso: result.date,
+            data_br: formatISOToBR(result.date),
+            horarios_disponiveis: result.availableSlots,
+            motivo_dia_bloqueado: result.dayBlockedReason || null,
+            horarios_indisponiveis: result.blockedSlots,
+          },
+        };
+      }
+
+      if (name === 'validar_cupom') {
+        const result = await sheetsService.validarCupom(
+          String(args.codigo || ''),
+          Number(args.valor_bruto || 0)
+        );
+        return {
+          responsePayload: {
+            ok: true,
+            ...result,
+          },
+        };
+      }
+
+      if (name === 'criar_agendamento_pix') {
+        const dados = args.dados_cliente || {};
+        const booking = await createBookingWithPix({
+          clienteNome: String(dados.nome || ''),
+          clienteWhats: String(dados.whatsapp || customerPhone),
+          endereco: String(dados.endereco || ''),
+          veiculo: String(dados.veiculo || ''),
+          placa: String(dados.placa || ''),
+          servico: String(args.servico || ''),
+          extras: Array.isArray(args.extras) ? args.extras.map(String) : [],
+          data: String(args.data || ''),
+          horario: String(args.horario || ''),
+          cupom: args.cupom ? String(args.cupom) : undefined,
+        });
+
+        const washerFullName = `${booking.washer.Nome} ${booking.washer.Sobrenome}`.trim();
+        return {
+          isolatedPixCode: booking.pix.pixCopiaCola,
+          osCode: booking.osCode,
+          responsePayload: {
+            ok: true,
+            os_code: booking.osCode,
+            reutilizou_pedido_existente: booking.reusedExisting,
+            data_br: formatISOToBR(booking.record.Data_Servico),
+            horario: booking.record.Horario,
+            servico: booking.record.Servico,
+            extras: booking.record.Extras_Adicionais || 'Nenhum',
+            cupom: booking.record.Cupom_Aplicado || 'Nenhum',
+            valor_total: booking.record.Valor_Total,
+            valor_total_formatado: formatBRL(booking.record.Valor_Total),
+            lavador: {
+              id_moto: booking.washer.ID_Moto,
+              nome: washerFullName,
+              moto: `${booking.washer.Moto_Modelo} ${booking.washer.Cor}`.trim(),
+              placa: booking.washer.Placa,
+            },
+            pix_enviado_em_mensagem_separada: true,
+            instrucao_agente:
+              'Apresente o resumo elegante do pedido com os dados do lavador e informe que o código Pix Copia e Cola seguirá logo abaixo em uma mensagem separada. NÃO escreva o código Pix na sua mensagem.',
+          },
+        };
+      }
+
+      if (name === 'consultar_status_pedido') {
+        const query = String(args.os_code_ou_telefone || customerPhone);
+        const record = await sheetsService.findAgendamentoByOsOrPhone(query);
+        if (!record) {
+          return {
+            responsePayload: {
+              ok: true,
+              encontrado: false,
+              mensagem: 'Nenhum agendamento encontrado para esse código de OS ou telefone.',
+            },
+          };
+        }
+        const washer = await sheetsService.findLavadorByMotoId(record.Unidade_Moto);
+        return {
+          responsePayload: {
+            ok: true,
+            encontrado: true,
+            os_code: record.ID_OS,
+            data_br: formatISOToBR(record.Data_Servico),
+            horario: record.Horario,
+            cliente: record.Cliente_Nome,
+            veiculo: `${record.Veiculo} (${record.Placa})`,
+            servico: record.Servico,
+            extras: record.Extras_Adicionais || 'Nenhum',
+            valor_total: formatBRL(record.Valor_Total),
+            status_pagamento: record.Status_Pagamento,
+            status_os: record.Status_OS,
+            lavador: `${washer.Nome} ${washer.Sobrenome} (${washer.Moto_Modelo} ${washer.Cor})`,
+          },
+        };
+      }
+
+      return {
+        responsePayload: { ok: false, error: `Tool desconhecida: ${name}` },
+      };
+    } catch (error) {
+      return {
+        responsePayload: {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Erro interno ao executar função.',
+        },
+      };
+    }
+  }
+
+  public async handleIncomingMessage(params: {
+    phone: string;
+    text: string;
+    profileName?: string;
+  }): Promise<AgentReplyResult> {
+    const normalizedPhone = normalizePhoneBR(params.phone) || params.phone;
+    return this.enqueueByPhone(normalizedPhone, async () => {
+      const session = this.getOrCreateSession(normalizedPhone, params.profileName);
+      const ai = this.getAiClient();
+
+      if (!ai) {
+        return this.handleOfflineDemoFallback(session, params.text);
+      }
+
+      session.history.push({
+        role: 'user',
+        parts: [{ text: params.text.trim() }],
+      });
+
+      if (session.history.length > MAX_HISTORY_MESSAGES) {
+        session.history = session.history.slice(-MAX_HISTORY_MESSAGES);
+      }
+
+      const systemInstruction = buildSalesSystemPrompt({
+        customerPhone: normalizedPhone,
+        profileName: session.profileName,
+      });
+
+      const toolCallsExecuted: string[] = [];
+      let isolatedPixCode: string | undefined;
+      let osCode: string | undefined;
+      let finalText = '';
+
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        const response = await ai.models.generateContent({
+          model: env.gemini.model,
+          contents: session.history,
+          config: {
+            systemInstruction,
+            temperature: 0.65,
+            tools: [{ functionDeclarations: AGENT_TOOLS }],
+          },
+        });
+
+        const candidateContent = response.candidates?.[0]?.content;
+        if (candidateContent) {
+          session.history.push(candidateContent);
+        }
+
+        const functionCalls = response.functionCalls;
+        if (functionCalls && functionCalls.length > 0) {
+          const functionResponseParts = [];
+
+          for (const call of functionCalls) {
+            const fnName = call.name || '';
+            toolCallsExecuted.push(fnName);
+            const execResult = await this.executeToolCall(
+              fnName,
+              (call.args as Record<string, any>) || {},
+              normalizedPhone
+            );
+
+            if (execResult.isolatedPixCode) {
+              isolatedPixCode = execResult.isolatedPixCode;
+            }
+            if (execResult.osCode) {
+              osCode = execResult.osCode;
+            }
+
+            functionResponseParts.push({
+              functionResponse: {
+                name: fnName,
+                response: execResult.responsePayload,
+              },
+            });
+          }
+
+          session.history.push({
+            role: 'user',
+            parts: functionResponseParts,
+          });
+          continue;
+        }
+
+        finalText = (response.text || '').trim();
+        break;
+      }
+
+      if (!finalText) {
+        finalText =
+          'Opa, tive um pequeno contratempo técnico por aqui! Pode repetir rapidinho pra eu te ajudar agora mesmo? 😊';
+      }
+
+      // Guardrail: never leak raw Pix code inside the text bubble if we are sending it isolated
+      if (isolatedPixCode) {
+        finalText = finalText.replace(isolatedPixCode, '').trim();
+      }
+
+      const bubbles = splitIntoBubbles(finalText);
+      return {
+        bubbles,
+        isolatedPixCode,
+        osCode,
+        usedFallbackMode: false,
+        toolCallsExecuted,
+      };
+    });
+  }
+
+  /**
+   * Consultative Demo Fallback used only when GEMINI_API_KEY is not configured yet,
+   * allowing the user to immediately test the WhatsApp flow & tools locally.
+   */
+  private async handleOfflineDemoFallback(
+    session: SessionState,
+    userText: string
+  ): Promise<AgentReplyResult> {
+    const msg = userText.trim();
+    const norm = msg
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
+    const greetingName = session.profileName ? `, ${session.profileName}` : '';
+    const toolCallsExecuted: string[] = [];
+
+    // 1. Check order status
+    const osMatch = msg.match(/\bEJ-\d{6}-[A-Z0-9]{4}\b/i);
+    if (osMatch || /\b(status|meu pedido|ja foi confirmado|que horas|lavador chega)\b/.test(norm)) {
+      toolCallsExecuted.push('consultar_status_pedido');
+      const record = await sheetsService.findAgendamentoByOsOrPhone(
+        osMatch ? osMatch[0] : session.phone
+      );
+      if (!record) {
+        return {
+          bubbles: [
+            `Consultei aqui no sistema${greetingName}, mas ainda não encontrei nenhum pedido vinculado ao seu número ou código informado.`,
+            `Se quiser, posso verificar os horários livres e já montar seu agendamento rapidinho! Qual o modelo do seu carro? 🚗`,
+          ],
+          usedFallbackMode: true,
+          toolCallsExecuted,
+        };
+      }
+      const washer = await sheetsService.findLavadorByMotoId(record.Unidade_Moto);
+      return {
+        bubbles: [
+          `Encontrei seu pedido *${record.ID_OS}*! 😊\n📅 ${formatISOToBR(record.Data_Servico)} às *${record.Horario}*\n🚗 ${record.Veiculo} (${record.Placa})\n💳 Pagamento: *${record.Status_Pagamento}* | Status: *${record.Status_OS}*\n🛵 Lavador: ${washer.Nome} ${washer.Sobrenome} (${washer.Moto_Modelo} ${washer.Cor})`,
+        ],
+        usedFallbackMode: true,
+        toolCallsExecuted,
+      };
+    }
+
+    // 2. Price objection
+    if (/\b(caro|barato|lava-jato|lava jato|desconto)\b/.test(norm)) {
+      return {
+        bubbles: [
+          `Te entendo super bem${greetingName}! Quando a gente coloca na ponta do lápis, acaba compensando muito mais: você economiza combustível, não pega fila e não perde 2 horas esperando no lava-jato.`,
+          `A gente vai até a porta da sua casa ou trabalho usando produtos profissionais *Vonixx e Cadillac* com lavagem técnica que não risca a pintura ✨`,
+          `Se você tiver algum cupom promocional (tipo *ECO10*), já me passa aqui que eu aplico na hora! Qual dia fica melhor pra você?`,
+        ],
+        usedFallbackMode: true,
+        toolCallsExecuted,
+      };
+    }
+
+    // 3. Condo / apartment objection
+    if (/\b(predio|condominio|apartamento|apto)\b/.test(norm)) {
+      return {
+        bubbles: [
+          `Sem problema nenhum! Atendemos todos os dias em condomínios de Belém e Ananindeua, tanto na área de lavagem quanto na garagem autorizada 😊`,
+          `A única coisa que a gente precisa no local é de *1 ponto de água (torneira)* e *1 tomada 110V* acessíveis. No seu condomínio tem esse espaço?`,
+        ],
+        usedFallbackMode: true,
+        toolCallsExecuted,
+      };
+    }
+
+    // 4. Date availability query
+    const dateMatch = msg.match(/\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{4}-\d{2}-\d{2}|hoje|amanh[aã])\b/i);
+    if (dateMatch && /\b(horario|horarios|vaga|disponivel|agenda|agendar|hoje|amanha)\b/.test(norm)) {
+      toolCallsExecuted.push('consultar_horarios_disponiveis');
+      const avail = await sheetsService.consultarHorariosDisponiveis(dateMatch[1]);
+      if (avail.availableSlots.length === 0) {
+        return {
+          bubbles: [
+            `Dei uma olhada aqui na agenda para *${formatISOToBR(avail.date)}*, mas infelizmente não temos mais horários livres nesse dia (${avail.dayBlockedReason || 'agenda cheia ou dentro da trava de 2h'}).`,
+            `Quer que eu veja os horários disponíveis para amanhã?`,
+          ],
+          usedFallbackMode: true,
+          toolCallsExecuted,
+        };
+      }
+      return {
+        bubbles: [
+          `Para *${formatISOToBR(avail.date)}* temos esses horários livres agora:\n🕒 *${avail.availableSlots.join(' • ')}*`,
+          `Qual desses fica melhor pra você? Só lembrando que precisamos de 1 ponto de água e 1 tomada 110V no local 💧⚡`,
+        ],
+        usedFallbackMode: true,
+        toolCallsExecuted,
+      };
+    }
+
+    // 5. Vehicle identification + Price Anchoring (Cera first!) + Contextual Upsell
+    const isSuv = /\b(suv|picape|pickup|hilux|sw4|compass|toro|creta|tracker|hrv|kicks|renegade|ranger|s10|corolla cross|t-cross|tcross|nivus|duster)\b/.test(norm);
+    const isHatchSedan = /\b(hatch|sedan|onix|hb20|polo|argo|mobi|kwid|corolla|civic|virtus|cronos|voyage|gol|ka|prisma|city|versa|yaris|sandero)\b/.test(norm);
+    const mentionsLeather = /\b(couro|banco de couro|bancos de couro)\b/.test(norm);
+    const mentionsRainTrip = /\b(chuva|mosqueiro|salinas|estrada|vidro|mancha)\b/.test(norm);
+
+    if (isSuv || isHatchSedan) {
+      const tipo = isSuv ? 'SUV / Picape' : 'Hatch / Sedan';
+      const precoCera = isSuv ? 'R$ 130,00' : 'R$ 110,00';
+      const precoPadrao = isSuv ? 'R$ 80,00' : 'R$ 70,00';
+
+      const bubbles = [
+        `Show! Pro seu *${tipo}*, a opção que o pessoal aqui de Belém mais escolhe é a:\n✨ *Lavagem Padrão + Aspiração + Cera* — *${precoCera}*\nEla já cria uma proteção contra o nosso sol forte e a chuva intensa, segurando o brilho por bem mais tempo!`,
+        `Também temos a *Lavagem Padrão + Aspiração* por *${precoPadrao}* (com produtos Vonixx/Cadillac).`,
+      ];
+
+      if (mentionsLeather) {
+        bubbles.push(
+          `Como você comentou dos bancos de couro, dá pra incluir a *Limpeza e Hidratação de Couro (+R$ 50)* pra evitar ressecamento no calor daqui! 😉`
+        );
+      } else if (mentionsRainTrip) {
+        bubbles.push(
+          `E pegando chuva/estrada, a *Cristalização de Vidros (+R$ 40)* deixa a visibilidade sensacional!`
+        );
+      } else {
+        bubbles.push(
+          `Qual dessas duas faz mais sentido pra você? Já me diz também se prefere hoje ou amanhã pra eu conferir os horários! (Lembrando que só precisamos de 1 torneira e 1 tomada 110V no local 💧⚡)`
+        );
+      }
+
+      return {
+        bubbles,
+        usedFallbackMode: true,
+        toolCallsExecuted,
+      };
+    }
+
+    // Default Step 1: Welcome & Quick Qualification
+    return {
+      bubbles: [
+        `Olá${greetingName}, tudo bem? Por aqui tá tudo certo! Sou a *${env.gemini.agentPersonaName}*, da *Eco Jato Delivery* 🚗✨`,
+        `A gente leva uma lavagem ecológica completa até a porta da sua casa ou trabalho em Belém e Ananindeua.`,
+        `Pra eu te passar os valores certinhos e ver os horários livres: qual é o *modelo do seu carro* e em qual *bairro* você está?`,
+      ],
+      usedFallbackMode: true,
+      toolCallsExecuted,
+    };
+  }
+}
+
+export const whatsappAgentService = new WhatsAppAgentService();

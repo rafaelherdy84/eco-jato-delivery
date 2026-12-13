@@ -1,0 +1,2084 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { google, type sheets_v4 } from 'googleapis';
+import { env, hasGoogleCredentials } from '../config/env.js';
+import {
+  AFTERNOON_SLOTS,
+  CONFIRMED_GOAL_STATUSES,
+  INACTIVE_BOOKING_STATUSES,
+  MONTHLY_FIXED_SALARY_GOAL,
+  MORNING_SLOTS,
+  STANDARD_SLOTS,
+  formatBRL,
+  resolveBaseService,
+  resolveExtraService,
+  type BaseService,
+  type ExtraService,
+  type TimeSlot,
+} from '../config/catalog.js';
+import {
+  getBelemNow,
+  getMonthKey,
+  isSlotAllowedByLeadTime,
+  normalizeDateToISO,
+  normalizePhoneBR,
+  normalizeSlot,
+} from '../utils/dateNormalizer.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// =============================================================================
+// Schema Types — 100% compatível com Google Sheets "Eco Jato - Gestão Operacional"
+// =============================================================================
+
+export interface AgendamentoRecord {
+  rowNumber?: number; // 1-based sheet row (header = 1, first data = 2)
+  ID_OS: string; // Col A
+  Data_Criacao: string; // Col B
+  Data_Servico: string; // Col C (AAAA-MM-DD)
+  Horario: string; // Col D (HH:mm)
+  Cliente_Nome: string; // Col E
+  Cliente_Whats: string; // Col F
+  Endereco: string; // Col G
+  Veiculo: string; // Col H
+  Placa: string; // Col I
+  Servico: string; // Col J
+  Valor_Total: number; // Col K
+  Status_Pagamento: string; // Col L
+  Unidade_Moto: string; // Col M
+  Comissao_Lavador: number; // Col N
+  Status_OS: string; // Col O
+  MP_Payment_ID: string; // Col P
+  Cupom_Aplicado: string; // Col Q
+  Extras_Adicionais: string; // Col R
+}
+
+export type BloqueioPeriodo = 'DIA_TODO' | 'MANHA' | 'TARDE' | TimeSlot;
+
+export interface BloqueioRecord {
+  Data: string; // AAAA-MM-DD
+  Periodo: BloqueioPeriodo;
+  Motivo: string;
+}
+
+export function normalizeBloqueioPeriodo(raw: string): BloqueioPeriodo | null {
+  const cleaned = String(raw || '').trim().toUpperCase();
+  if (!cleaned) return null;
+  if (cleaned === 'DIA_TODO' || cleaned === 'DIA TODO' || cleaned === 'DIA') return 'DIA_TODO';
+  if (cleaned === 'MANHA' || cleaned === 'MANHÃ') return 'MANHA';
+  if (cleaned === 'TARDE') return 'TARDE';
+  const slot = normalizeSlot(raw);
+  if (slot) return slot;
+  return null;
+}
+
+export interface UpsertLavadorInput {
+  ID_Moto?: string;
+  Nome: string;
+  Sobrenome: string;
+  Telefone: string;
+  Moto_Modelo: string;
+  Cor: string;
+  Placa: string;
+  Foto_URL?: string;
+  Status?: 'ativo' | 'inativo';
+  Email?: string;
+}
+
+export interface DashboardWasherProgress {
+  ID_Moto: string;
+  NomeCompleto: string;
+  Moto_Modelo: string;
+  Cor: string;
+  Placa: string;
+  Status: string;
+  Email: string;
+  Telefone: string;
+  confirmedCount: number;
+  completedCount: number;
+  goalLimit: number;
+  progressPercent: number;
+  isWithinFixedSalaryGoal: boolean;
+  totalCommission: number;
+  totalRevenue: number;
+  statusLabel: string;
+}
+
+export interface DashboardCustomerCRM {
+  clienteWhats: string;
+  clienteNome: string;
+  veiculos: string[];
+  placas: string[];
+  ultimoEndereco: string;
+  totalAgendamentos: number;
+  lavagensConfirmadas: number;
+  totalGasto: number;
+  ultimaLavagem: string;
+  diasSemLavar: number | null;
+  precisaReativacao: boolean;
+}
+
+export interface DashboardAnalytics {
+  monthKey: string;
+  todayIso: string;
+  kpis: {
+    faturamentoConfirmadoMes: number;
+    faturamentoHoje: number;
+    receitaPendentePix: number;
+    ticketMedio: number;
+    totalAgendamentosMes: number;
+    confirmadosMes: number;
+    concluidosMes: number;
+    emDeslocamentoMes: number;
+    pendentesMes: number;
+    canceladosMes: number;
+    taxaConversao: number;
+    totalComissoesMes: number;
+    agendamentosHoje: number;
+    pendentesExpiradosCount: number;
+    lavadoresAtivos: number;
+    cuponsAtivos: number;
+    bloqueiosFuturos: number;
+  };
+  washerProgress: DashboardWasherProgress[];
+  dailySeries: Array<{
+    date: string;
+    label: string;
+    confirmedCount: number;
+    revenue: number;
+    pendingCount: number;
+  }>;
+  serviceBreakdown: Array<{
+    servico: string;
+    count: number;
+    revenue: number;
+  }>;
+  extraBreakdown: Array<{
+    extra: string;
+    count: number;
+    attachRatePercent: number;
+  }>;
+  couponStats: Array<{
+    codigo: string;
+    tipo: 'PORCENTAGEM' | 'FIXO';
+    valor: number;
+    status: 'ativo' | 'inativo';
+    usesConfirmed: number;
+    usesTotal: number;
+    revenueGenerated: number;
+  }>;
+  customers: DashboardCustomerCRM[];
+}
+
+export interface CupomRecord {
+  Codigo: string;
+  Tipo: 'PORCENTAGEM' | 'FIXO';
+  Valor: number;
+  Status: 'ativo' | 'inativo';
+}
+
+export interface LavadorRecord {
+  ID_Moto: string;
+  Nome: string;
+  Sobrenome: string;
+  Telefone: string;
+  Moto_Modelo: string;
+  Cor: string;
+  Placa: string;
+  Foto_URL: string;
+  Status: string;
+  Email: string;
+}
+
+export interface CouponValidationResult {
+  valid: boolean;
+  codigo: string;
+  tipo?: 'PORCENTAGEM' | 'FIXO';
+  valorDesconto: number;
+  valorBruto: number;
+  valorFinal: number;
+  message: string;
+}
+
+export interface SlotAvailabilityResult {
+  date: string; // AAAA-MM-DD
+  availableSlots: TimeSlot[];
+  blockedSlots: Array<{ slot: TimeSlot; reason: string }>;
+  dayBlockedReason?: string;
+}
+
+export interface CommissionCalculation {
+  monthKey: string;
+  unidadeMoto: string;
+  confirmedCountBefore: number;
+  washNumberInMonth: number;
+  goalLimit: number;
+  isWithinFixedSalaryGoal: boolean;
+  fullTableCommission: number;
+  recordedCommission: number;
+  operationalLabel: string;
+}
+
+export interface CreateBookingInput {
+  clienteNome: string;
+  clienteWhats: string;
+  endereco: string;
+  veiculo: string;
+  placa: string;
+  servico: string;
+  extras?: string[];
+  data: string;
+  horario: string;
+  cupom?: string;
+  unidadeMoto?: string;
+  mpPaymentId?: string;
+}
+
+export interface BookingCreationPreview {
+  baseService: BaseService;
+  extraServices: ExtraService[];
+  valorBruto: number;
+  desconto: number;
+  valorFinal: number;
+  cupomAplicado: string;
+  dataIso: string;
+  horario: TimeSlot;
+  washer: LavadorRecord;
+  commission: CommissionCalculation;
+}
+
+interface LocalDemoDB {
+  agendamentos: AgendamentoRecord[];
+  bloqueios: BloqueioRecord[];
+  cupons: CupomRecord[];
+  lavadores: LavadorRecord[];
+}
+
+const SHEET_TABS = {
+  AGENDAMENTOS: 'Agendamentos',
+  BLOQUEIOS: 'Bloqueios',
+  CUPONS: 'Cupons',
+  LAVADORES: 'Lavadores',
+} as const;
+
+const DEFAULT_DEMO_DB: LocalDemoDB = {
+  agendamentos: [],
+  bloqueios: [],
+  cupons: [
+    { Codigo: 'ECO10', Tipo: 'PORCENTAGEM', Valor: 10, Status: 'ativo' },
+    { Codigo: 'BELEM15', Tipo: 'FIXO', Valor: 15, Status: 'ativo' },
+    { Codigo: 'EXPIRADO20', Tipo: 'PORCENTAGEM', Valor: 20, Status: 'inativo' },
+  ],
+  lavadores: [
+    {
+      ID_Moto: 'MOTO-01',
+      Nome: 'Carlos Eduardo',
+      Sobrenome: 'Silva',
+      Telefone: '5591999990001',
+      Moto_Modelo: 'Honda Fan 125',
+      Cor: 'Preta',
+      Placa: 'QVA-4B12',
+      Foto_URL: '',
+      Status: 'ativo',
+      Email: 'carlos.lavador@ecojatodelivery.com.br',
+    },
+  ],
+};
+
+function parseMoney(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const cleaned = String(value ?? '0')
+    .replace(/R\$/gi, '')
+    .replace(/\s+/g, '')
+    .replace(/\.(?=\d{3}(?:,|$))/g, '')
+    .replace(',', '.');
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? Math.round(num * 100) / 100 : 0;
+}
+
+function rowToAgendamento(row: string[], rowNumber: number): AgendamentoRecord {
+  let normalizedDate = (row[2] || '').trim();
+  if (normalizedDate) {
+    try {
+      normalizedDate = normalizeDateToISO(normalizedDate);
+    } catch {
+      // Keep raw string if legacy row has malformed date
+    }
+  }
+
+  return {
+    rowNumber,
+    ID_OS: (row[0] || '').trim(),
+    Data_Criacao: (row[1] || '').trim(),
+    Data_Servico: normalizedDate,
+    Horario: normalizeSlot(row[3] || '') || (row[3] || '').trim(),
+    Cliente_Nome: (row[4] || '').trim(),
+    Cliente_Whats: (row[5] || '').trim(),
+    Endereco: (row[6] || '').trim(),
+    Veiculo: (row[7] || '').trim(),
+    Placa: (row[8] || '').trim().toUpperCase(),
+    Servico: (row[9] || '').trim(),
+    Valor_Total: parseMoney(row[10]),
+    Status_Pagamento: (row[11] || '').trim().toLowerCase(),
+    Unidade_Moto: (row[12] || 'MOTO-01').trim(),
+    Comissao_Lavador: parseMoney(row[13]),
+    Status_OS: (row[14] || '').trim().toLowerCase(),
+    MP_Payment_ID: (row[15] || '').trim(),
+    Cupom_Aplicado: (row[16] || '').trim(),
+    Extras_Adicionais: (row[17] || '').trim(),
+  };
+}
+
+function agendamentoToRow(record: AgendamentoRecord): (string | number)[] {
+  return [
+    record.ID_OS, // A
+    record.Data_Criacao, // B
+    record.Data_Servico, // C
+    record.Horario, // D
+    record.Cliente_Nome, // E
+    record.Cliente_Whats, // F
+    record.Endereco, // G
+    record.Veiculo, // H
+    record.Placa, // I
+    record.Servico, // J
+    Number(record.Valor_Total.toFixed(2)), // K
+    record.Status_Pagamento, // L
+    record.Unidade_Moto, // M
+    Number(record.Comissao_Lavador.toFixed(2)), // N
+    record.Status_OS, // O
+    record.MP_Payment_ID, // P
+    record.Cupom_Aplicado, // Q
+    record.Extras_Adicionais, // R
+  ];
+}
+
+export class SheetsService {
+  private sheetsClient: sheets_v4.Sheets | null = null;
+  private demoDbPath: string;
+  private memoryDemoDb: LocalDemoDB | null = null;
+  private readonly useDemoStorage: boolean;
+  private readonly writeLocks = new Map<string, Promise<unknown>>();
+
+  constructor(options?: { demoMode?: boolean; demoDbPath?: string; initialDemoData?: Partial<LocalDemoDB> }) {
+    this.useDemoStorage =
+      options?.demoMode ?? (env.demoMode || !env.google.sheetId || !hasGoogleCredentials());
+    this.demoDbPath =
+      options?.demoDbPath ?? path.resolve(__dirname, '../../data/demo-db.json');
+
+    if (this.useDemoStorage) {
+      if (options?.initialDemoData) {
+        this.memoryDemoDb = {
+          agendamentos: [...(options.initialDemoData.agendamentos ?? [])],
+          bloqueios: [...(options.initialDemoData.bloqueios ?? [])],
+          cupons: [...(options.initialDemoData.cupons ?? DEFAULT_DEMO_DB.cupons)],
+          lavadores: [...(options.initialDemoData.lavadores ?? DEFAULT_DEMO_DB.lavadores)],
+        };
+      }
+    }
+  }
+
+  public isDemoStorage(): boolean {
+    return this.useDemoStorage;
+  }
+
+  public setDemoDbPath(nextPath: string): void {
+    this.demoDbPath = nextPath;
+  }
+
+  public getDemoDbPath(): string {
+    return this.demoDbPath;
+  }
+
+  /**
+   * Serializes concurrent mutations on the same key (slot lock or OS confirmation lock)
+   * to enforce strict anti-duplicity.
+   */
+  public async withLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.writeLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => gate);
+    this.writeLocks.set(lockKey, chained);
+
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.writeLocks.get(lockKey) === chained) {
+        this.writeLocks.delete(lockKey);
+      }
+    }
+  }
+
+  private getGoogleSheetsClient(): sheets_v4.Sheets {
+    if (this.sheetsClient) return this.sheetsClient;
+
+    const auth = new google.auth.JWT({
+      email: env.google.serviceAccountEmail,
+      key: env.google.privateKey,
+      scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+    });
+
+    this.sheetsClient = google.sheets({ version: 'v4', auth });
+    return this.sheetsClient;
+  }
+
+  private loadDemoDb(): LocalDemoDB {
+    if (this.memoryDemoDb) return this.memoryDemoDb;
+
+    try {
+      if (fs.existsSync(this.demoDbPath)) {
+        const raw = fs.readFileSync(this.demoDbPath, 'utf-8');
+        const parsed = JSON.parse(raw) as LocalDemoDB;
+        return {
+          agendamentos: parsed.agendamentos || [],
+          bloqueios: parsed.bloqueios || [],
+          cupons: parsed.cupons || DEFAULT_DEMO_DB.cupons,
+          lavadores: parsed.lavadores || DEFAULT_DEMO_DB.lavadores,
+        };
+      }
+    } catch (error) {
+      console.warn('[SheetsService] Falha ao ler demo-db.json, recriando base padrão:', error);
+    }
+
+    const fresh: LocalDemoDB = JSON.parse(JSON.stringify(DEFAULT_DEMO_DB));
+    this.saveDemoDb(fresh);
+    return fresh;
+  }
+
+  private saveDemoDb(db: LocalDemoDB): void {
+    if (this.memoryDemoDb) {
+      this.memoryDemoDb = db;
+      return;
+    }
+    const dir = path.dirname(this.demoDbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(this.demoDbPath, JSON.stringify(db, null, 2), 'utf-8');
+  }
+
+  // ===========================================================================
+  // Read Operations (4 abas oficiais)
+  // ===========================================================================
+
+  public async listAgendamentos(): Promise<AgendamentoRecord[]> {
+    if (this.useDemoStorage) {
+      const db = this.loadDemoDb();
+      return db.agendamentos.map((item, idx) => ({ ...item, rowNumber: idx + 2 }));
+    }
+
+    const client = this.getGoogleSheetsClient();
+    const res = await client.spreadsheets.values.get({
+      spreadsheetId: env.google.sheetId,
+      range: `${SHEET_TABS.AGENDAMENTOS}!A2:R`,
+    });
+
+    const rows = res.data.values || [];
+    return rows
+      .map((row, index) => rowToAgendamento(row as string[], index + 2))
+      .filter((record) => Boolean(record.ID_OS));
+  }
+
+  public async listBloqueios(): Promise<BloqueioRecord[]> {
+    if (this.useDemoStorage) {
+      return this.loadDemoDb().bloqueios
+        .map((item) => {
+          const periodo = normalizeBloqueioPeriodo(item.Periodo);
+          if (!periodo) return null;
+          return {
+            Data: normalizeDateToISO(item.Data),
+            Periodo: periodo,
+            Motivo: String(item.Motivo || 'Bloqueio operacional').trim(),
+          };
+        })
+        .filter((item): item is BloqueioRecord => Boolean(item));
+    }
+
+    const client = this.getGoogleSheetsClient();
+    const res = await client.spreadsheets.values.get({
+      spreadsheetId: env.google.sheetId,
+      range: `${SHEET_TABS.BLOQUEIOS}!A2:C`,
+    });
+
+    const rows = res.data.values || [];
+    const results: BloqueioRecord[] = [];
+    for (const row of rows) {
+      const rawDate = String(row[0] || '').trim();
+      const rawPeriodo = String(row[1] || '').trim();
+      if (!rawDate || !rawPeriodo) continue;
+      try {
+        const normalizedDate = normalizeDateToISO(rawDate);
+        const periodo = normalizeBloqueioPeriodo(rawPeriodo);
+        if (!periodo) continue;
+        results.push({
+          Data: normalizedDate,
+          Periodo: periodo,
+          Motivo: String(row[2] || 'Bloqueio operacional').trim(),
+        });
+      } catch {
+        // Ignore invalid legacy row
+      }
+    }
+    return results;
+  }
+
+  public async listCupons(): Promise<CupomRecord[]> {
+    if (this.useDemoStorage) {
+      return this.loadDemoDb().cupons;
+    }
+
+    const client = this.getGoogleSheetsClient();
+    const res = await client.spreadsheets.values.get({
+      spreadsheetId: env.google.sheetId,
+      range: `${SHEET_TABS.CUPONS}!A2:D`,
+    });
+
+    const rows = res.data.values || [];
+    return rows
+      .filter((row) => Boolean(row[0]))
+      .map((row) => ({
+        Codigo: String(row[0] || '').trim().toUpperCase(),
+        Tipo:
+          String(row[1] || '')
+            .trim()
+            .toUpperCase()
+            .includes('PORC')
+            ? 'PORCENTAGEM'
+            : 'FIXO',
+        Valor: parseMoney(row[2]),
+        Status:
+          String(row[3] || '')
+            .trim()
+            .toLowerCase() === 'ativo'
+            ? 'ativo'
+            : 'inativo',
+      }));
+  }
+
+  public async listLavadores(): Promise<LavadorRecord[]> {
+    if (this.useDemoStorage) {
+      return this.loadDemoDb().lavadores;
+    }
+
+    const client = this.getGoogleSheetsClient();
+    const res = await client.spreadsheets.values.get({
+      spreadsheetId: env.google.sheetId,
+      range: `${SHEET_TABS.LAVADORES}!A2:J`,
+    });
+
+    const rows = res.data.values || [];
+    const lavadores = rows
+      .filter((row) => Boolean(row[0]))
+      .map((row) => ({
+        ID_Moto: String(row[0] || '').trim(),
+        Nome: String(row[1] || '').trim(),
+        Sobrenome: String(row[2] || '').trim(),
+        Telefone: normalizePhoneBR(String(row[3] || '')),
+        Moto_Modelo: String(row[4] || '').trim(),
+        Cor: String(row[5] || '').trim(),
+        Placa: String(row[6] || '').trim().toUpperCase(),
+        Foto_URL: String(row[7] || '').trim(),
+        Status: String(row[8] || 'ativo').trim().toLowerCase(),
+        Email: String(row[9] || '').trim(),
+      }));
+
+    return lavadores.length > 0 ? lavadores : DEFAULT_DEMO_DB.lavadores;
+  }
+
+  public async getActiveLavadores(): Promise<LavadorRecord[]> {
+    const all = await this.listLavadores();
+    const active = all.filter((w) => w.Status === 'ativo');
+    return active.length > 0 ? active : all;
+  }
+
+  // ===========================================================================
+  // Availability & Bloqueios + Trava 2h de Antecedência (UTC-3 Belém)
+  // ===========================================================================
+
+  public async consultarHorariosDisponiveis(
+    dateInput: string,
+    referenceDate: Date = new Date()
+  ): Promise<SlotAvailabilityResult> {
+    const isoDate = normalizeDateToISO(dateInput, referenceDate);
+    const nowBelem = getBelemNow(referenceDate);
+
+    if (isoDate < nowBelem.isoDate) {
+      return {
+        date: isoDate,
+        availableSlots: [],
+        blockedSlots: STANDARD_SLOTS.map((slot) => ({
+          slot,
+          reason: 'Data anterior ao dia atual',
+        })),
+        dayBlockedReason: 'Não é possível agendar para datas passadas.',
+      };
+    }
+
+    const [bloqueios, agendamentos, activeWashers] = await Promise.all([
+      this.listBloqueios(),
+      this.listAgendamentos(),
+      this.getActiveLavadores(),
+    ]);
+
+    const dayBlocks = bloqueios.filter((b) => b.Data === isoDate);
+    const fullDayBlock = dayBlocks.find((b) => b.Periodo === 'DIA_TODO');
+    if (fullDayBlock) {
+      return {
+        date: isoDate,
+        availableSlots: [],
+        blockedSlots: STANDARD_SLOTS.map((slot) => ({
+          slot,
+          reason: fullDayBlock.Motivo || 'Dia bloqueado operacionalmente',
+        })),
+        dayBlockedReason: fullDayBlock.Motivo || 'Agenda fechada nesta data.',
+      };
+    }
+
+    const morningBlock = dayBlocks.find((b) => b.Periodo === 'MANHA');
+    const afternoonBlock = dayBlocks.find((b) => b.Periodo === 'TARDE');
+
+    const activeBookingsOnDate = agendamentos.filter(
+      (a) =>
+        a.Data_Servico === isoDate &&
+        !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
+        !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
+    );
+
+    const totalWasherCapacity = Math.max(1, activeWashers.length);
+    const availableSlots: TimeSlot[] = [];
+    const blockedSlots: Array<{ slot: TimeSlot; reason: string }> = [];
+
+    for (const slot of STANDARD_SLOTS) {
+      if (morningBlock && MORNING_SLOTS.includes(slot)) {
+        blockedSlots.push({
+          slot,
+          reason: morningBlock.Motivo || 'Período da manhã bloqueado',
+        });
+        continue;
+      }
+
+      if (afternoonBlock && AFTERNOON_SLOTS.includes(slot)) {
+        blockedSlots.push({
+          slot,
+          reason: afternoonBlock.Motivo || 'Período da tarde bloqueado',
+        });
+        continue;
+      }
+
+      const slotBlock = dayBlocks.find((b) => b.Periodo === slot);
+      if (slotBlock) {
+        blockedSlots.push({
+          slot,
+          reason: slotBlock.Motivo || `Horário ${slot} bloqueado operacionalmente`,
+        });
+        continue;
+      }
+
+      if (!isSlotAllowedByLeadTime(isoDate, slot, referenceDate)) {
+        blockedSlots.push({
+          slot,
+          reason: 'Antecedência mínima de 2 horas para agendamentos no mesmo dia',
+        });
+        continue;
+      }
+
+      const bookingsInSlot = activeBookingsOnDate.filter((a) => a.Horario === slot);
+      if (bookingsInSlot.length >= totalWasherCapacity) {
+        blockedSlots.push({
+          slot,
+          reason: 'Horário já reservado',
+        });
+        continue;
+      }
+
+      availableSlots.push(slot);
+    }
+
+    return {
+      date: isoDate,
+      availableSlots,
+      blockedSlots,
+    };
+  }
+
+  // ===========================================================================
+  // Cupons
+  // ===========================================================================
+
+  public async validarCupom(
+    codigoInput: string,
+    valorBruto: number
+  ): Promise<CouponValidationResult> {
+    const codigo = String(codigoInput || '').trim().toUpperCase();
+    const safeBruto = Math.max(0, Math.round(valorBruto * 100) / 100);
+
+    if (!codigo) {
+      return {
+        valid: false,
+        codigo: '',
+        valorDesconto: 0,
+        valorBruto: safeBruto,
+        valorFinal: safeBruto,
+        message: 'Nenhum cupom informado.',
+      };
+    }
+
+    const cupons = await this.listCupons();
+    const cupom = cupons.find((c) => c.Codigo.toUpperCase() === codigo);
+
+    if (!cupom) {
+      return {
+        valid: false,
+        codigo,
+        valorDesconto: 0,
+        valorBruto: safeBruto,
+        valorFinal: safeBruto,
+        message: `Cupom "${codigo}" não encontrado.`,
+      };
+    }
+
+    if (cupom.Status !== 'ativo') {
+      return {
+        valid: false,
+        codigo,
+        tipo: cupom.Tipo,
+        valorDesconto: 0,
+        valorBruto: safeBruto,
+        valorFinal: safeBruto,
+        message: `O cupom "${codigo}" está inativo ou expirado.`,
+      };
+    }
+
+    let desconto =
+      cupom.Tipo === 'PORCENTAGEM'
+        ? (safeBruto * cupom.Valor) / 100
+        : cupom.Valor;
+
+    desconto = Math.min(safeBruto, Math.max(0, Math.round(desconto * 100) / 100));
+    const valorFinal = Math.max(1, Math.round((safeBruto - desconto) * 100) / 100);
+
+    return {
+      valid: true,
+      codigo: cupom.Codigo,
+      tipo: cupom.Tipo,
+      valorDesconto: desconto,
+      valorBruto: safeBruto,
+      valorFinal,
+      message:
+        cupom.Tipo === 'PORCENTAGEM'
+          ? `Cupom ${cupom.Codigo} aplicado: ${cupom.Valor}% de desconto (-${formatBRL(desconto)}).`
+          : `Cupom ${cupom.Codigo} aplicado: desconto de ${formatBRL(desconto)}.`,
+    };
+  }
+
+  // ===========================================================================
+  // Regra de Comissão Mensal (Meta 50 Lavagens = Salário Fixo -> 51ª libera comissão)
+  // ===========================================================================
+
+  public isConfirmedForMonthlyGoal(record: AgendamentoRecord): boolean {
+    const payStatus = (record.Status_Pagamento || '').toLowerCase();
+    const osStatus = (record.Status_OS || '').toLowerCase();
+
+    if (INACTIVE_BOOKING_STATUSES.has(payStatus) || INACTIVE_BOOKING_STATUSES.has(osStatus)) {
+      return false;
+    }
+
+    return (
+      CONFIRMED_GOAL_STATUSES.has(payStatus) ||
+      payStatus === 'approved' ||
+      CONFIRMED_GOAL_STATUSES.has(osStatus)
+    );
+  }
+
+  public async calculateCommissionForWash(params: {
+    dataServicoIso: string;
+    unidadeMoto: string;
+    baseService: BaseService;
+    extraServices: ExtraService[];
+    excludeOsId?: string;
+  }): Promise<CommissionCalculation> {
+    const monthKey = getMonthKey(params.dataServicoIso);
+    const agendamentos = await this.listAgendamentos();
+
+    const confirmedCountBefore = agendamentos.filter((item) => {
+      if (params.excludeOsId && item.ID_OS === params.excludeOsId) return false;
+      if (!item.Data_Servico) return false;
+      if (item.Data_Servico.slice(0, 7) !== monthKey) return false;
+      if (item.Unidade_Moto !== params.unidadeMoto) return false;
+      return this.isConfirmedForMonthlyGoal(item);
+    }).length;
+
+    const washNumberInMonth = confirmedCountBefore + 1;
+    const extrasCommission = params.extraServices.reduce((sum, e) => sum + e.commission, 0);
+    const fullTableCommission =
+      Math.round((params.baseService.commission + extrasCommission) * 100) / 100;
+
+    const isWithinFixedSalaryGoal = washNumberInMonth <= MONTHLY_FIXED_SALARY_GOAL;
+    const recordedCommission = isWithinFixedSalaryGoal ? 0.0 : fullTableCommission;
+
+    const operationalLabel = isWithinFixedSalaryGoal
+      ? `Lavagem #${washNumberInMonth} de ${MONTHLY_FIXED_SALARY_GOAL} - Salário Fixo`
+      : `${formatBRL(recordedCommission)} (Lavagem #${washNumberInMonth} - Comissão Liberada)`;
+
+    return {
+      monthKey,
+      unidadeMoto: params.unidadeMoto,
+      confirmedCountBefore,
+      washNumberInMonth,
+      goalLimit: MONTHLY_FIXED_SALARY_GOAL,
+      isWithinFixedSalaryGoal,
+      fullTableCommission,
+      recordedCommission,
+      operationalLabel,
+    };
+  }
+
+  // ===========================================================================
+  // Criação de OS com Trava Anti-Duplicidade
+  // ===========================================================================
+
+  public generateOsId(referenceDate: Date = new Date()): string {
+    const now = getBelemNow(referenceDate);
+    const dateCompact = now.isoDate.replace(/-/g, '').slice(2); // YYMMDD
+    const randomPart = crypto.randomBytes(2).toString('hex').toUpperCase();
+    return `EJ-${dateCompact}-${randomPart}`;
+  }
+
+  public async prepareBooking(
+    input: CreateBookingInput,
+    referenceDate: Date = new Date()
+  ): Promise<BookingCreationPreview> {
+    const baseService = resolveBaseService(input.servico);
+    if (!baseService) {
+      throw new Error(
+        `Serviço inválido: "${input.servico}". Informe um serviço oficial do catálogo Eco Jato.`
+      );
+    }
+
+    const extraServices: ExtraService[] = [];
+    const seenExtras = new Set<string>();
+    for (const rawExtra of input.extras || []) {
+      const resolved = resolveExtraService(rawExtra);
+      if (resolved && !seenExtras.has(resolved.id)) {
+        seenExtras.add(resolved.id);
+        extraServices.push(resolved);
+      }
+    }
+
+    const dataIso = normalizeDateToISO(input.data, referenceDate);
+    const horario = normalizeSlot(input.horario);
+    if (!horario) {
+      throw new Error(
+        `Horário inválido: "${input.horario}". Horários permitidos: ${STANDARD_SLOTS.join(', ')}.`
+      );
+    }
+
+    const availability = await this.consultarHorariosDisponiveis(dataIso, referenceDate);
+    if (!availability.availableSlots.includes(horario)) {
+      const blocked = availability.blockedSlots.find((b) => b.slot === horario);
+      throw new Error(
+        `O horário ${horario} em ${dataIso} não está disponível (${blocked?.reason || availability.dayBlockedReason || 'indisponível'}).`
+      );
+    }
+
+    const [activeWashers, agendamentos] = await Promise.all([
+      this.getActiveLavadores(),
+      this.listAgendamentos(),
+    ]);
+
+    const busyMotosInSlot = new Set(
+      agendamentos
+        .filter(
+          (a) =>
+            a.Data_Servico === dataIso &&
+            a.Horario === horario &&
+            !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
+            !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
+        )
+        .map((a) => a.Unidade_Moto)
+    );
+
+    const chosenWasher =
+      (input.unidadeMoto &&
+        activeWashers.find(
+          (w) => w.ID_Moto === input.unidadeMoto && !busyMotosInSlot.has(w.ID_Moto)
+        )) ||
+      activeWashers.find((w) => !busyMotosInSlot.has(w.ID_Moto));
+
+    if (!chosenWasher) {
+      throw new Error(`Não há unidade móvel disponível às ${horario} de ${dataIso}.`);
+    }
+
+    const extrasTotal = extraServices.reduce((sum, e) => sum + e.price, 0);
+    const valorBruto = Math.round((baseService.price + extrasTotal) * 100) / 100;
+
+    let desconto = 0;
+    let valorFinal = valorBruto;
+    let cupomAplicado = '';
+
+    if (input.cupom && input.cupom.trim()) {
+      const couponResult = await this.validarCupom(input.cupom, valorBruto);
+      if (!couponResult.valid) {
+        throw new Error(couponResult.message);
+      }
+      desconto = couponResult.valorDesconto;
+      valorFinal = couponResult.valorFinal;
+      cupomAplicado = couponResult.codigo;
+    }
+
+    const commission = await this.calculateCommissionForWash({
+      dataServicoIso: dataIso,
+      unidadeMoto: chosenWasher.ID_Moto,
+      baseService,
+      extraServices,
+    });
+
+    return {
+      baseService,
+      extraServices,
+      valorBruto,
+      desconto,
+      valorFinal,
+      cupomAplicado,
+      dataIso,
+      horario,
+      washer: chosenWasher,
+      commission,
+    };
+  }
+
+  public async createAgendamento(
+    input: CreateBookingInput,
+    referenceDate: Date = new Date()
+  ): Promise<{
+    record: AgendamentoRecord;
+    preview: BookingCreationPreview;
+    reusedExisting: boolean;
+  }> {
+    const dataIso = normalizeDateToISO(input.data, referenceDate);
+    const horario = normalizeSlot(input.horario);
+    if (!horario) {
+      throw new Error(`Horário inválido: "${input.horario}".`);
+    }
+
+    const normalizedWhats = normalizePhoneBR(input.clienteWhats);
+    const normalizedPlaca = input.placa.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+
+    return this.withLock(`slot:${dataIso}:${horario}`, async () => {
+      // Anti-duplicity: check if same customer + date + slot + plate already has an active pending OS
+      const existingList = await this.listAgendamentos();
+      const duplicatePending = existingList.find(
+        (item) =>
+          item.Data_Servico === dataIso &&
+          item.Horario === horario &&
+          normalizePhoneBR(item.Cliente_Whats) === normalizedWhats &&
+          item.Placa.replace(/[^A-Z0-9]/g, '') === normalizedPlaca.replace(/[^A-Z0-9]/g, '') &&
+          item.Status_Pagamento === 'aguardando_pagamento' &&
+          !INACTIVE_BOOKING_STATUSES.has(item.Status_OS)
+      );
+
+      if (duplicatePending) {
+        const baseService = resolveBaseService(duplicatePending.Servico) || resolveBaseService(input.servico)!;
+        const extraServices = duplicatePending.Extras_Adicionais
+          ? duplicatePending.Extras_Adicionais.split(',')
+              .map((s) => resolveExtraService(s.trim()))
+              .filter((e): e is ExtraService => Boolean(e))
+          : [];
+        const washers = await this.listLavadores();
+        const washer =
+          washers.find((w) => w.ID_Moto === duplicatePending.Unidade_Moto) || washers[0];
+        const commission = await this.calculateCommissionForWash({
+          dataServicoIso: duplicatePending.Data_Servico,
+          unidadeMoto: duplicatePending.Unidade_Moto,
+          baseService,
+          extraServices,
+          excludeOsId: duplicatePending.ID_OS,
+        });
+
+        return {
+          record: duplicatePending,
+          preview: {
+            baseService,
+            extraServices,
+            valorBruto: duplicatePending.Valor_Total,
+            desconto: 0,
+            valorFinal: duplicatePending.Valor_Total,
+            cupomAplicado: duplicatePending.Cupom_Aplicado,
+            dataIso: duplicatePending.Data_Servico,
+            horario: horario,
+            washer,
+            commission,
+          },
+          reusedExisting: true,
+        };
+      }
+
+      const preview = await this.prepareBooking(input, referenceDate);
+      const nowBelem = getBelemNow(referenceDate);
+
+      const record: AgendamentoRecord = {
+        ID_OS: this.generateOsId(referenceDate),
+        Data_Criacao: nowBelem.isoDateTime,
+        Data_Servico: preview.dataIso,
+        Horario: preview.horario,
+        Cliente_Nome: input.clienteNome.trim(),
+        Cliente_Whats: normalizedWhats,
+        Endereco: input.endereco.trim(),
+        Veiculo: input.veiculo.trim(),
+        Placa: normalizedPlaca,
+        Servico: preview.baseService.officialName,
+        Valor_Total: preview.valorFinal,
+        Status_Pagamento: 'aguardando_pagamento',
+        Unidade_Moto: preview.washer.ID_Moto,
+        Comissao_Lavador: preview.commission.recordedCommission,
+        Status_OS: 'aguardando_pagamento',
+        MP_Payment_ID: input.mpPaymentId || '',
+        Cupom_Aplicado: preview.cupomAplicado,
+        Extras_Adicionais: preview.extraServices.map((e) => e.officialName).join(', '),
+      };
+
+      await this.appendAgendamento(record);
+      return { record, preview, reusedExisting: false };
+    });
+  }
+
+  private async appendAgendamento(record: AgendamentoRecord): Promise<void> {
+    if (this.useDemoStorage) {
+      const db = this.loadDemoDb();
+      record.rowNumber = db.agendamentos.length + 2;
+      db.agendamentos.push(record);
+      this.saveDemoDb(db);
+      return;
+    }
+
+    const client = this.getGoogleSheetsClient();
+    await client.spreadsheets.values.append({
+      spreadsheetId: env.google.sheetId,
+      range: `${SHEET_TABS.AGENDAMENTOS}!A:R`,
+      valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: {
+        values: [agendamentoToRow(record)],
+      },
+    });
+  }
+
+  public async updateAgendamento(
+    idOs: string,
+    patch: Partial<Omit<AgendamentoRecord, 'ID_OS' | 'rowNumber'>>
+  ): Promise<AgendamentoRecord> {
+    return this.withLock(`os:${idOs}`, async () => {
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        const idx = db.agendamentos.findIndex((a) => a.ID_OS === idOs);
+        if (idx === -1) {
+          throw new Error(`OS ${idOs} não encontrada.`);
+        }
+        const updated: AgendamentoRecord = {
+          ...db.agendamentos[idx],
+          ...patch,
+          ID_OS: idOs,
+          rowNumber: idx + 2,
+        };
+        db.agendamentos[idx] = updated;
+        this.saveDemoDb(db);
+        return updated;
+      }
+
+      const list = await this.listAgendamentos();
+      const existing = list.find((a) => a.ID_OS === idOs);
+      if (!existing || !existing.rowNumber) {
+        throw new Error(`OS ${idOs} não encontrada na planilha.`);
+      }
+
+      const updated: AgendamentoRecord = {
+        ...existing,
+        ...patch,
+        ID_OS: idOs,
+      };
+
+      const client = this.getGoogleSheetsClient();
+      await client.spreadsheets.values.update({
+        spreadsheetId: env.google.sheetId,
+        range: `${SHEET_TABS.AGENDAMENTOS}!A${existing.rowNumber}:R${existing.rowNumber}`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: {
+          values: [agendamentoToRow(updated)],
+        },
+      });
+
+      return updated;
+    });
+  }
+
+  /**
+   * Atomically confirms a booking payment (anti-duplicity guard).
+   * Returns { alreadyConfirmed: true } if the payment was already processed.
+   */
+  public async confirmBookingPayment(params: {
+    idOs?: string;
+    mpPaymentId?: string;
+  }): Promise<{
+    alreadyConfirmed: boolean;
+    record: AgendamentoRecord;
+    commission: CommissionCalculation;
+    washer: LavadorRecord;
+  }> {
+    const all = await this.listAgendamentos();
+    const target = all.find(
+      (a) =>
+        (params.idOs && a.ID_OS === params.idOs) ||
+        (params.mpPaymentId && a.MP_Payment_ID === String(params.mpPaymentId))
+    );
+
+    if (!target) {
+      throw new Error(
+        `Agendamento não localizado para confirmação (OS=${params.idOs || '-'}, MP=${params.mpPaymentId || '-'}).`
+      );
+    }
+
+    return this.withLock(`confirm:${target.ID_OS}`, async () => {
+      // Re-read inside lock to guarantee idempotency
+      const freshList = await this.listAgendamentos();
+      const current = freshList.find((a) => a.ID_OS === target.ID_OS);
+      if (!current) {
+        throw new Error(`OS ${target.ID_OS} não encontrada.`);
+      }
+
+      const baseService = resolveBaseService(current.Servico);
+      if (!baseService) {
+        throw new Error(`Serviço não reconhecido na OS ${current.ID_OS}: ${current.Servico}`);
+      }
+
+      const extraServices = current.Extras_Adicionais
+        ? current.Extras_Adicionais.split(',')
+            .map((name) => resolveExtraService(name.trim()))
+            .filter((e): e is ExtraService => Boolean(e))
+        : [];
+
+      const washers = await this.listLavadores();
+      const washer =
+        washers.find((w) => w.ID_Moto === current.Unidade_Moto) || washers[0];
+
+      const alreadyConfirmed =
+        current.Status_Pagamento === 'pago' ||
+        CONFIRMED_GOAL_STATUSES.has(current.Status_OS);
+
+      const commission = await this.calculateCommissionForWash({
+        dataServicoIso: current.Data_Servico,
+        unidadeMoto: current.Unidade_Moto,
+        baseService,
+        extraServices,
+        excludeOsId: current.ID_OS,
+      });
+
+      if (alreadyConfirmed) {
+        return {
+          alreadyConfirmed: true,
+          record: current,
+          commission,
+          washer,
+        };
+      }
+
+      const updated = await this.updateAgendamento(current.ID_OS, {
+        Status_Pagamento: 'pago',
+        Status_OS: 'confirmado',
+        Comissao_Lavador: commission.recordedCommission,
+        MP_Payment_ID: params.mpPaymentId ? String(params.mpPaymentId) : current.MP_Payment_ID,
+      });
+
+      return {
+        alreadyConfirmed: false,
+        record: updated,
+        commission,
+        washer,
+      };
+    });
+  }
+
+  public async findAgendamentoByOsOrPhone(
+    osCodeOrPhone: string
+  ): Promise<AgendamentoRecord | null> {
+    const query = String(osCodeOrPhone || '').trim();
+    if (!query) return null;
+
+    const all = await this.listAgendamentos();
+
+    // Direct OS code match
+    const byOs = all.find((a) => a.ID_OS.toUpperCase() === query.toUpperCase());
+    if (byOs) return byOs;
+
+    // Phone number match (return most recent appointment for that customer)
+    const normalizedPhone = normalizePhoneBR(query);
+    if (!normalizedPhone) return null;
+
+    const matches = all.filter((a) => {
+      const rowPhone = normalizePhoneBR(a.Cliente_Whats);
+      return (
+        rowPhone === normalizedPhone ||
+        rowPhone.endsWith(normalizedPhone.slice(-8)) ||
+        normalizedPhone.endsWith(rowPhone.slice(-8))
+      );
+    });
+
+    if (matches.length === 0) return null;
+    return matches[matches.length - 1];
+  }
+
+  public async findLavadorByMotoId(motoId: string): Promise<LavadorRecord> {
+    const washers = await this.listLavadores();
+    return washers.find((w) => w.ID_Moto === motoId) || washers[0];
+  }
+
+  // ===========================================================================
+  // Admin CRUD Operations (Bloqueios, Cupons, Lavadores, Agendamentos)
+  // Compatível 100% com Modo Demo e Google Sheets API v4
+  // ===========================================================================
+
+  private async rewriteSmallTab(
+    tabName: string,
+    endCol: string,
+    rows: (string | number)[][]
+  ): Promise<void> {
+    const client = this.getGoogleSheetsClient();
+    await client.spreadsheets.values.clear({
+      spreadsheetId: env.google.sheetId,
+      range: `${tabName}!A2:${endCol}`,
+    });
+
+    if (rows.length > 0) {
+      await client.spreadsheets.values.update({
+        spreadsheetId: env.google.sheetId,
+        range: `${tabName}!A2:${endCol}${rows.length + 1}`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: rows },
+      });
+    }
+  }
+
+  // --- Bloqueios (Dia todo, Manhã, Tarde ou Horário específico) ---
+
+  public async upsertBloqueio(input: {
+    data: string;
+    periodo: string;
+    motivo?: string;
+  }): Promise<BloqueioRecord> {
+    const dataIso = normalizeDateToISO(input.data);
+    const periodo = normalizeBloqueioPeriodo(input.periodo);
+    if (!periodo) {
+      throw new Error(
+        `Período/horário inválido: "${input.periodo}". Use DIA_TODO, MANHA, TARDE ou um horário (${STANDARD_SLOTS.join(', ')}).`
+      );
+    }
+    const motivo = String(input.motivo || 'Bloqueio operacional').trim() || 'Bloqueio operacional';
+    const record: BloqueioRecord = { Data: dataIso, Periodo: periodo, Motivo: motivo };
+
+    return this.withLock('tab:Bloqueios', async () => {
+      const list = await this.listBloqueios();
+      const idx = list.findIndex((b) => b.Data === dataIso && b.Periodo === periodo);
+      if (idx >= 0) {
+        list[idx] = record;
+      } else {
+        list.push(record);
+      }
+
+      list.sort((a, b) =>
+        a.Data === b.Data ? a.Periodo.localeCompare(b.Periodo) : a.Data.localeCompare(b.Data)
+      );
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.bloqueios = list;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.BLOQUEIOS,
+          'C',
+          list.map((b) => [b.Data, b.Periodo, b.Motivo])
+        );
+      }
+
+      return record;
+    });
+  }
+
+  public async deleteBloqueio(data: string, periodoInput: string): Promise<{ deleted: boolean }> {
+    const dataIso = normalizeDateToISO(data);
+    const periodo = normalizeBloqueioPeriodo(periodoInput);
+    if (!periodo) {
+      throw new Error(`Período/horário inválido: "${periodoInput}".`);
+    }
+
+    return this.withLock('tab:Bloqueios', async () => {
+      const list = await this.listBloqueios();
+      const next = list.filter((b) => !(b.Data === dataIso && b.Periodo === periodo));
+      const deleted = next.length < list.length;
+
+      if (!deleted) {
+        return { deleted: false };
+      }
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.bloqueios = next;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.BLOQUEIOS,
+          'C',
+          next.map((b) => [b.Data, b.Periodo, b.Motivo])
+        );
+      }
+
+      return { deleted: true };
+    });
+  }
+
+  // --- Cupons ---
+
+  public async upsertCupom(input: {
+    codigo: string;
+    tipo: 'PORCENTAGEM' | 'FIXO';
+    valor: number;
+    status?: 'ativo' | 'inativo';
+  }): Promise<CupomRecord> {
+    const codigo = String(input.codigo || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+
+    if (codigo.length < 3) {
+      throw new Error('O código do cupom deve ter pelo menos 3 caracteres alfanuméricos.');
+    }
+
+    const tipo = input.tipo === 'FIXO' ? 'FIXO' : 'PORCENTAGEM';
+    const valor = Math.round(Number(input.valor) * 100) / 100;
+    if (!Number.isFinite(valor) || valor <= 0) {
+      throw new Error('O valor do desconto deve ser maior que zero.');
+    }
+    if (tipo === 'PORCENTAGEM' && valor > 100) {
+      throw new Error('Cupons percentuais devem ter valor entre 1% e 100%.');
+    }
+
+    const status: 'ativo' | 'inativo' = input.status === 'inativo' ? 'inativo' : 'ativo';
+    const record: CupomRecord = { Codigo: codigo, Tipo: tipo, Valor: valor, Status: status };
+
+    return this.withLock('tab:Cupons', async () => {
+      const list = await this.listCupons();
+      const idx = list.findIndex((c) => c.Codigo.toUpperCase() === codigo);
+      if (idx >= 0) {
+        list[idx] = record;
+      } else {
+        list.push(record);
+      }
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.cupons = list;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.CUPONS,
+          'D',
+          list.map((c) => [c.Codigo, c.Tipo, c.Valor, c.Status])
+        );
+      }
+
+      return record;
+    });
+  }
+
+  public async toggleCupomStatus(codigoInput: string): Promise<CupomRecord> {
+    const codigo = String(codigoInput || '').trim().toUpperCase();
+    return this.withLock('tab:Cupons', async () => {
+      const list = await this.listCupons();
+      const idx = list.findIndex((c) => c.Codigo.toUpperCase() === codigo);
+      if (idx === -1) {
+        throw new Error(`Cupom "${codigo}" não encontrado.`);
+      }
+
+      const updated: CupomRecord = {
+        ...list[idx],
+        Status: list[idx].Status === 'ativo' ? 'inativo' : 'ativo',
+      };
+      list[idx] = updated;
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.cupons = list;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.CUPONS,
+          'D',
+          list.map((c) => [c.Codigo, c.Tipo, c.Valor, c.Status])
+        );
+      }
+
+      return updated;
+    });
+  }
+
+  public async deleteCupom(codigoInput: string): Promise<{ deleted: boolean }> {
+    const codigo = String(codigoInput || '').trim().toUpperCase();
+    return this.withLock('tab:Cupons', async () => {
+      const list = await this.listCupons();
+      const next = list.filter((c) => c.Codigo.toUpperCase() !== codigo);
+      const deleted = next.length < list.length;
+
+      if (!deleted) return { deleted: false };
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.cupons = next;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.CUPONS,
+          'D',
+          next.map((c) => [c.Codigo, c.Tipo, c.Valor, c.Status])
+        );
+      }
+
+      return { deleted: true };
+    });
+  }
+
+  // --- Lavadores / Unidades Móveis ---
+
+  public async upsertLavador(input: UpsertLavadorInput): Promise<LavadorRecord> {
+    const nome = String(input.Nome || '').trim();
+    const sobrenome = String(input.Sobrenome || '').trim();
+    if (nome.length < 2) {
+      throw new Error('Informe o nome do lavador.');
+    }
+    const motoModelo = String(input.Moto_Modelo || '').trim();
+    if (motoModelo.length < 2) {
+      throw new Error('Informe o modelo da moto/unidade.');
+    }
+
+    return this.withLock('tab:Lavadores', async () => {
+      const list = await this.listLavadores();
+      let idMoto = String(input.ID_Moto || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '');
+
+      if (!idMoto) {
+        let seq = list.length + 1;
+        while (list.some((w) => w.ID_Moto === `MOTO-${String(seq).padStart(2, '0')}`)) {
+          seq += 1;
+        }
+        idMoto = `MOTO-${String(seq).padStart(2, '0')}`;
+      }
+
+      const record: LavadorRecord = {
+        ID_Moto: idMoto,
+        Nome: nome,
+        Sobrenome: sobrenome,
+        Telefone: normalizePhoneBR(String(input.Telefone || '')),
+        Moto_Modelo: motoModelo,
+        Cor: String(input.Cor || '').trim(),
+        Placa: String(input.Placa || '').trim().toUpperCase(),
+        Foto_URL: String(input.Foto_URL || '').trim(),
+        Status: input.Status === 'inativo' ? 'inativo' : 'ativo',
+        Email: String(input.Email || '').trim(),
+      };
+
+      const idx = list.findIndex((w) => w.ID_Moto.toUpperCase() === idMoto);
+      if (idx >= 0) {
+        list[idx] = record;
+      } else {
+        list.push(record);
+      }
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.lavadores = list;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.LAVADORES,
+          'J',
+          list.map((w) => [
+            w.ID_Moto,
+            w.Nome,
+            w.Sobrenome,
+            w.Telefone,
+            w.Moto_Modelo,
+            w.Cor,
+            w.Placa,
+            w.Foto_URL,
+            w.Status,
+            w.Email,
+          ])
+        );
+      }
+
+      return record;
+    });
+  }
+
+  public async toggleLavadorStatus(idMotoInput: string): Promise<LavadorRecord> {
+    const idMoto = String(idMotoInput || '').trim().toUpperCase();
+    return this.withLock('tab:Lavadores', async () => {
+      const list = await this.listLavadores();
+      const idx = list.findIndex((w) => w.ID_Moto.toUpperCase() === idMoto);
+      if (idx === -1) {
+        throw new Error(`Lavador "${idMoto}" não encontrado.`);
+      }
+
+      const currentStatus = list[idx].Status === 'ativo' ? 'ativo' : 'inativo';
+      const activeCount = list.filter((w) => w.Status === 'ativo').length;
+      if (currentStatus === 'ativo' && activeCount <= 1) {
+        throw new Error(
+          'Não é possível desativar o único lavador ativo. Cadastre ou ative outro antes.'
+        );
+      }
+
+      const updated: LavadorRecord = {
+        ...list[idx],
+        Status: currentStatus === 'ativo' ? 'inativo' : 'ativo',
+      };
+      list[idx] = updated;
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.lavadores = list;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.LAVADORES,
+          'J',
+          list.map((w) => [
+            w.ID_Moto,
+            w.Nome,
+            w.Sobrenome,
+            w.Telefone,
+            w.Moto_Modelo,
+            w.Cor,
+            w.Placa,
+            w.Foto_URL,
+            w.Status,
+            w.Email,
+          ])
+        );
+      }
+
+      return updated;
+    });
+  }
+
+  public async deleteLavador(idMotoInput: string): Promise<{ deleted: boolean }> {
+    const idMoto = String(idMotoInput || '').trim().toUpperCase();
+    return this.withLock('tab:Lavadores', async () => {
+      const list = await this.listLavadores();
+      if (list.length <= 1) {
+        throw new Error('É necessário manter pelo menos 1 lavador cadastrado no sistema.');
+      }
+
+      const next = list.filter((w) => w.ID_Moto.toUpperCase() !== idMoto);
+      const deleted = next.length < list.length;
+      if (!deleted) return { deleted: false };
+
+      if (!next.some((w) => w.Status === 'ativo')) {
+        next[0] = { ...next[0], Status: 'ativo' };
+      }
+
+      if (this.useDemoStorage) {
+        const db = this.loadDemoDb();
+        db.lavadores = next;
+        this.saveDemoDb(db);
+      } else {
+        await this.rewriteSmallTab(
+          SHEET_TABS.LAVADORES,
+          'J',
+          next.map((w) => [
+            w.ID_Moto,
+            w.Nome,
+            w.Sobrenome,
+            w.Telefone,
+            w.Moto_Modelo,
+            w.Cor,
+            w.Placa,
+            w.Foto_URL,
+            w.Status,
+            w.Email,
+          ])
+        );
+      }
+
+      return { deleted: true };
+    });
+  }
+
+  // --- Gestão de Agendamentos (Reagendar / Cancelar / Expirar Pix pendentes) ---
+
+  public async rescheduleOrUpdateAgendamento(
+    idOs: string,
+    updates: {
+      data?: string;
+      horario?: string;
+      unidadeMoto?: string;
+      endereco?: string;
+      veiculo?: string;
+      placa?: string;
+      statusOs?: string;
+      statusPagamento?: string;
+    }
+  ): Promise<AgendamentoRecord> {
+    const existingList = await this.listAgendamentos();
+    const existing = existingList.find((a) => a.ID_OS === idOs);
+    if (!existing) {
+      throw new Error(`OS ${idOs} não encontrada.`);
+    }
+
+    const patch: Partial<Omit<AgendamentoRecord, 'ID_OS' | 'rowNumber'>> = {};
+
+    const nextDate = updates.data ? normalizeDateToISO(updates.data) : existing.Data_Servico;
+    const nextSlot = updates.horario ? normalizeSlot(updates.horario) : normalizeSlot(existing.Horario);
+    if (updates.horario && !nextSlot) {
+      throw new Error(`Horário inválido: "${updates.horario}".`);
+    }
+    const finalSlot = nextSlot || existing.Horario;
+    const nextMoto = updates.unidadeMoto
+      ? updates.unidadeMoto.trim().toUpperCase()
+      : existing.Unidade_Moto;
+    const nextStatusOs = updates.statusOs ? updates.statusOs.trim().toLowerCase() : existing.Status_OS;
+    const nextStatusPay = updates.statusPagamento
+      ? updates.statusPagamento.trim().toLowerCase()
+      : existing.Status_Pagamento;
+
+    const slotOrMotoChanged =
+      nextDate !== existing.Data_Servico ||
+      finalSlot !== existing.Horario ||
+      nextMoto !== existing.Unidade_Moto;
+
+    if (
+      slotOrMotoChanged &&
+      !INACTIVE_BOOKING_STATUSES.has(nextStatusOs) &&
+      !INACTIVE_BOOKING_STATUSES.has(nextStatusPay)
+    ) {
+      const conflict = existingList.find(
+        (a) =>
+          a.ID_OS !== idOs &&
+          a.Data_Servico === nextDate &&
+          a.Horario === finalSlot &&
+          a.Unidade_Moto === nextMoto &&
+          !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
+          !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
+      );
+      if (conflict) {
+        throw new Error(
+          `A unidade ${nextMoto} já está ocupada em ${nextDate} às ${finalSlot} (OS ${conflict.ID_OS}).`
+        );
+      }
+    }
+
+    if (updates.data) patch.Data_Servico = nextDate;
+    if (updates.horario) patch.Horario = finalSlot;
+    if (updates.unidadeMoto) patch.Unidade_Moto = nextMoto;
+    if (updates.endereco !== undefined) patch.Endereco = updates.endereco.trim();
+    if (updates.veiculo !== undefined) patch.Veiculo = updates.veiculo.trim();
+    if (updates.placa !== undefined) patch.Placa = updates.placa.trim().toUpperCase();
+    if (updates.statusOs !== undefined) patch.Status_OS = nextStatusOs;
+    if (updates.statusPagamento !== undefined) patch.Status_Pagamento = nextStatusPay;
+
+    return this.updateAgendamento(idOs, patch);
+  }
+
+  public async cancelAgendamento(idOs: string): Promise<AgendamentoRecord> {
+    const all = await this.listAgendamentos();
+    const existing = all.find((a) => a.ID_OS === idOs);
+    if (!existing) {
+      throw new Error(`OS ${idOs} não encontrada.`);
+    }
+
+    const nextPaymentStatus =
+      existing.Status_Pagamento.toLowerCase() === 'aguardando_pagamento'
+        ? 'cancelado'
+        : existing.Status_Pagamento;
+
+    return this.updateAgendamento(idOs, {
+      Status_OS: 'cancelado',
+      Status_Pagamento: nextPaymentStatus,
+    });
+  }
+
+  public parseBelemDateTimeMs(dateTimeStr: string): number | null {
+    const match = String(dateTimeStr || '')
+      .trim()
+      .match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+    if (!match) return null;
+    const ms = Date.parse(`${match[1]}T${match[2]}-03:00`);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  public async expireStalePendingBookings(
+    maxAgeMinutes = 30,
+    referenceDate: Date = new Date()
+  ): Promise<{ expiredCount: number; expiredOsCodes: string[] }> {
+    const thresholdMs = referenceDate.getTime() - Math.max(1, maxAgeMinutes) * 60 * 1000;
+    const all = await this.listAgendamentos();
+    const expiredOsCodes: string[] = [];
+
+    for (const item of all) {
+      if (
+        item.Status_Pagamento.toLowerCase() !== 'aguardando_pagamento' ||
+        item.Status_OS.toLowerCase() !== 'aguardando_pagamento'
+      ) {
+        continue;
+      }
+
+      const createdMs = this.parseBelemDateTimeMs(item.Data_Criacao);
+      if (createdMs !== null && createdMs <= thresholdMs) {
+        await this.updateAgendamento(item.ID_OS, {
+          Status_OS: 'cancelado',
+          Status_Pagamento: 'expirado',
+        });
+        expiredOsCodes.push(item.ID_OS);
+      }
+    }
+
+    return { expiredCount: expiredOsCodes.length, expiredOsCodes };
+  }
+
+  // --- Executive Dashboard Analytics + CRM ---
+
+  public async getDashboardAnalytics(
+    monthKeyInput?: string,
+    referenceDate: Date = new Date()
+  ): Promise<DashboardAnalytics> {
+    const nowBelem = getBelemNow(referenceDate);
+    const todayIso = nowBelem.isoDate;
+    const monthKey =
+      monthKeyInput && /^\d{4}-\d{2}$/.test(monthKeyInput.trim())
+        ? monthKeyInput.trim()
+        : todayIso.slice(0, 7);
+
+    const [agendamentos, bloqueios, cupons, lavadores] = await Promise.all([
+      this.listAgendamentos(),
+      this.listBloqueios(),
+      this.listCupons(),
+      this.listLavadores(),
+    ]);
+
+    const monthBookings = agendamentos.filter(
+      (a) => a.Data_Servico && a.Data_Servico.slice(0, 7) === monthKey
+    );
+
+    const isConfirmed = (a: AgendamentoRecord) => this.isConfirmedForMonthlyGoal(a);
+    const isPending = (a: AgendamentoRecord) =>
+      a.Status_Pagamento.toLowerCase() === 'aguardando_pagamento' &&
+      !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase());
+    const isCancelled = (a: AgendamentoRecord) =>
+      INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) ||
+      INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase());
+
+    const confirmedMonth = monthBookings.filter(isConfirmed);
+    const pendingMonth = monthBookings.filter(isPending);
+    const cancelledMonth = monthBookings.filter(isCancelled);
+
+    const faturamentoConfirmadoMes = Math.round(
+      confirmedMonth.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
+    ) / 100;
+    const receitaPendentePix = Math.round(
+      pendingMonth.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
+    ) / 100;
+    const totalComissoesMes = Math.round(
+      confirmedMonth.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
+    ) / 100;
+    const ticketMedio =
+      confirmedMonth.length > 0
+        ? Math.round((faturamentoConfirmadoMes / confirmedMonth.length) * 100) / 100
+        : 0;
+
+    const todayBookings = agendamentos.filter(
+      (a) => a.Data_Servico === todayIso && !isCancelled(a)
+    );
+    const faturamentoHoje = Math.round(
+      todayBookings.filter(isConfirmed).reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
+    ) / 100;
+
+    const concluidosMes = monthBookings.filter(
+      (a) => a.Status_OS.toLowerCase() === 'concluido'
+    ).length;
+    const emDeslocamentoMes = monthBookings.filter(
+      (a) => a.Status_OS.toLowerCase() === 'em_deslocamento'
+    ).length;
+
+    const nonCancelledCount = monthBookings.length;
+    const taxaConversao =
+      nonCancelledCount > 0
+        ? Math.round((confirmedMonth.length / nonCancelledCount) * 1000) / 10
+        : 0;
+
+    const staleThresholdMs = referenceDate.getTime() - 30 * 60 * 1000;
+    const pendentesExpiradosCount = agendamentos.filter((a) => {
+      if (!isPending(a)) return false;
+      const ms = this.parseBelemDateTimeMs(a.Data_Criacao);
+      return ms !== null && ms <= staleThresholdMs;
+    }).length;
+
+    // Washer progress toward Meta 50
+    const washerProgress: DashboardWasherProgress[] = lavadores.map((w) => {
+      const washerConfirmed = confirmedMonth.filter((a) => a.Unidade_Moto === w.ID_Moto);
+      const confirmedCount = washerConfirmed.length;
+      const completedCount = washerConfirmed.filter(
+        (a) => a.Status_OS.toLowerCase() === 'concluido'
+      ).length;
+      const totalCommission = Math.round(
+        washerConfirmed.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
+      ) / 100;
+      const totalRevenue = Math.round(
+        washerConfirmed.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
+      ) / 100;
+      const isWithinFixedSalaryGoal = confirmedCount < MONTHLY_FIXED_SALARY_GOAL;
+      const progressPercent = Math.min(
+        100,
+        Math.round((confirmedCount / MONTHLY_FIXED_SALARY_GOAL) * 100)
+      );
+      const statusLabel =
+        confirmedCount < MONTHLY_FIXED_SALARY_GOAL
+          ? `${confirmedCount}/${MONTHLY_FIXED_SALARY_GOAL} — Salário Fixo (faltam ${MONTHLY_FIXED_SALARY_GOAL - confirmedCount})`
+          : `${confirmedCount}/${MONTHLY_FIXED_SALARY_GOAL} — Comissão Liberada (${formatBRL(totalCommission)})`;
+
+      return {
+        ID_Moto: w.ID_Moto,
+        NomeCompleto: `${w.Nome} ${w.Sobrenome}`.trim(),
+        Moto_Modelo: w.Moto_Modelo,
+        Cor: w.Cor,
+        Placa: w.Placa,
+        Status: w.Status,
+        Email: w.Email,
+        Telefone: w.Telefone,
+        confirmedCount,
+        completedCount,
+        goalLimit: MONTHLY_FIXED_SALARY_GOAL,
+        progressPercent,
+        isWithinFixedSalaryGoal,
+        totalCommission,
+        totalRevenue,
+        statusLabel,
+      };
+    });
+
+    // Daily chart series: 14 days centered around today when viewing current month, or full month days
+    const dailyMap = new Map<
+      string,
+      { confirmedCount: number; revenue: number; pendingCount: number }
+    >();
+    const isCurrentMonth = monthKey === todayIso.slice(0, 7);
+    const seriesDates: string[] = [];
+
+    if (isCurrentMonth) {
+      const baseDate = new Date(`${todayIso}T12:00:00Z`);
+      for (let offset = -9; offset <= 4; offset += 1) {
+        const d = new Date(baseDate.getTime() + offset * 86400000);
+        const iso = d.toISOString().slice(0, 10);
+        seriesDates.push(iso);
+        dailyMap.set(iso, { confirmedCount: 0, revenue: 0, pendingCount: 0 });
+      }
+    } else {
+      const [y, m] = monthKey.split('-').map(Number);
+      const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      for (let day = 1; day <= daysInMonth; day += 1) {
+        const iso = `${monthKey}-${String(day).padStart(2, '0')}`;
+        seriesDates.push(iso);
+        dailyMap.set(iso, { confirmedCount: 0, revenue: 0, pendingCount: 0 });
+      }
+    }
+
+    for (const a of agendamentos) {
+      const bucket = dailyMap.get(a.Data_Servico);
+      if (!bucket) continue;
+      if (isConfirmed(a)) {
+        bucket.confirmedCount += 1;
+        bucket.revenue = Math.round((bucket.revenue + (a.Valor_Total || 0)) * 100) / 100;
+      } else if (isPending(a)) {
+        bucket.pendingCount += 1;
+      }
+    }
+
+    const dailySeries = seriesDates.map((date) => {
+      const b = dailyMap.get(date)!;
+      const [, mm, dd] = date.split('-');
+      return {
+        date,
+        label: `${dd}/${mm}`,
+        confirmedCount: b.confirmedCount,
+        revenue: b.revenue,
+        pendingCount: b.pendingCount,
+      };
+    });
+
+    // Service breakdown
+    const serviceMap = new Map<string, { count: number; revenue: number }>();
+    for (const a of confirmedMonth) {
+      const key = a.Servico || 'Outros';
+      const curr = serviceMap.get(key) || { count: 0, revenue: 0 };
+      curr.count += 1;
+      curr.revenue = Math.round((curr.revenue + (a.Valor_Total || 0)) * 100) / 100;
+      serviceMap.set(key, curr);
+    }
+    const serviceBreakdown = Array.from(serviceMap.entries())
+      .map(([servico, stats]) => ({ servico, ...stats }))
+      .sort((a, b) => b.count - a.count);
+
+    // Extra attach breakdown
+    const extraMap = new Map<string, number>();
+    for (const a of confirmedMonth) {
+      if (!a.Extras_Adicionais) continue;
+      const items = a.Extras_Adicionais.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const extra of items) {
+        extraMap.set(extra, (extraMap.get(extra) || 0) + 1);
+      }
+    }
+    const extraBreakdown = Array.from(extraMap.entries())
+      .map(([extra, count]) => ({
+        extra,
+        count,
+        attachRatePercent:
+          confirmedMonth.length > 0
+            ? Math.round((count / confirmedMonth.length) * 1000) / 10
+            : 0,
+      }))
+      .sort((a, b) => b.count - a.count);
+
+    // Coupon usage stats (all-time across agendamentos)
+    const couponStats = cupons.map((c) => {
+      const matching = agendamentos.filter(
+        (a) => a.Cupom_Aplicado && a.Cupom_Aplicado.toUpperCase() === c.Codigo.toUpperCase()
+      );
+      const confirmedUses = matching.filter(isConfirmed);
+      return {
+        codigo: c.Codigo,
+        tipo: c.Tipo,
+        valor: c.Valor,
+        status: c.Status,
+        usesConfirmed: confirmedUses.length,
+        usesTotal: matching.length,
+        revenueGenerated:
+          Math.round(
+            confirmedUses.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
+          ) / 100,
+      };
+    });
+
+    // CRM Customer aggregation
+    const customerMap = new Map<
+      string,
+      {
+        clienteWhats: string;
+        clienteNome: string;
+        veiculos: Set<string>;
+        placas: Set<string>;
+        ultimoEndereco: string;
+        totalAgendamentos: number;
+        lavagensConfirmadas: number;
+        totalGasto: number;
+        ultimaLavagem: string;
+      }
+    >();
+
+    for (const a of agendamentos) {
+      const phoneKey = normalizePhoneBR(a.Cliente_Whats) || a.Cliente_Nome.toLowerCase();
+      if (!phoneKey) continue;
+      const existing = customerMap.get(phoneKey) || {
+        clienteWhats: normalizePhoneBR(a.Cliente_Whats) || a.Cliente_Whats,
+        clienteNome: a.Cliente_Nome,
+        veiculos: new Set<string>(),
+        placas: new Set<string>(),
+        ultimoEndereco: a.Endereco,
+        totalAgendamentos: 0,
+        lavagensConfirmadas: 0,
+        totalGasto: 0,
+        ultimaLavagem: '',
+      };
+
+      existing.clienteNome = a.Cliente_Nome || existing.clienteNome;
+      existing.ultimoEndereco = a.Endereco || existing.ultimoEndereco;
+      if (a.Veiculo) existing.veiculos.add(a.Veiculo);
+      if (a.Placa) existing.placas.add(a.Placa);
+      existing.totalAgendamentos += 1;
+
+      if (isConfirmed(a)) {
+        existing.lavagensConfirmadas += 1;
+        existing.totalGasto = Math.round((existing.totalGasto + (a.Valor_Total || 0)) * 100) / 100;
+        if (!existing.ultimaLavagem || a.Data_Servico > existing.ultimaLavagem) {
+          existing.ultimaLavagem = a.Data_Servico;
+        }
+      }
+
+      customerMap.set(phoneKey, existing);
+    }
+
+    const todayNoonMs = Date.parse(`${todayIso}T12:00:00Z`);
+    const customers: DashboardCustomerCRM[] = Array.from(customerMap.values())
+      .map((c) => {
+        let diasSemLavar: number | null = null;
+        if (c.ultimaLavagem && /^\d{4}-\d{2}-\d{2}$/.test(c.ultimaLavagem)) {
+          const lastMs = Date.parse(`${c.ultimaLavagem}T12:00:00Z`);
+          if (Number.isFinite(lastMs)) {
+            diasSemLavar = Math.floor((todayNoonMs - lastMs) / 86400000);
+          }
+        }
+        return {
+          clienteWhats: c.clienteWhats,
+          clienteNome: c.clienteNome,
+          veiculos: Array.from(c.veiculos),
+          placas: Array.from(c.placas),
+          ultimoEndereco: c.ultimoEndereco,
+          totalAgendamentos: c.totalAgendamentos,
+          lavagensConfirmadas: c.lavagensConfirmadas,
+          totalGasto: c.totalGasto,
+          ultimaLavagem: c.ultimaLavagem,
+          diasSemLavar,
+          precisaReativacao: diasSemLavar !== null && diasSemLavar >= 15,
+        };
+      })
+      .sort((a, b) => b.totalGasto - a.totalGasto || b.totalAgendamentos - a.totalAgendamentos);
+
+    return {
+      monthKey,
+      todayIso,
+      kpis: {
+        faturamentoConfirmadoMes,
+        faturamentoHoje,
+        receitaPendentePix,
+        ticketMedio,
+        totalAgendamentosMes: monthBookings.length,
+        confirmadosMes: confirmedMonth.length,
+        concluidosMes,
+        emDeslocamentoMes,
+        pendentesMes: pendingMonth.length,
+        canceladosMes: cancelledMonth.length,
+        taxaConversao,
+        totalComissoesMes,
+        agendamentosHoje: todayBookings.length,
+        pendentesExpiradosCount,
+        lavadoresAtivos: lavadores.filter((w) => w.Status === 'ativo').length,
+        cuponsAtivos: cupons.filter((c) => c.Status === 'ativo').length,
+        bloqueiosFuturos: bloqueios.filter((b) => b.Data >= todayIso).length,
+      },
+      washerProgress,
+      dailySeries,
+      serviceBreakdown,
+      extraBreakdown,
+      couponStats,
+      customers,
+    };
+  }
+}
+
+export const sheetsService = new SheetsService();

@@ -1,0 +1,12 @@
+node_modules
+backend/node_modules
+backend/dist
+backend/data
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+legacy-apps-script
+deploy
+*.log

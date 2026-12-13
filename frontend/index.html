@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0A4D3C" />
+  <title>Eco Jato Delivery — Lavagem Ecológica a Domicílio em Belém e Ananindeua</title>
+  <meta name="description" content="Agende sua lavagem automotiva ecológica a domicílio em Belém e Ananindeua. Produtos Vonixx e Cadillac, zero fila e pagamento rápido via Pix." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Header -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">💧</div>
+        <div>
+          <span class="brand-name">Eco Jato Delivery</span>
+          <span class="brand-sub">Belém &amp; Ananindeua • PA</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="demo-badge" class="badge badge-demo hidden">Modo Demo</span>
+        <button id="open-chat-btn" type="button" class="btn btn-outline btn-sm hidden">
+          💬 Simular Agente WhatsApp
+        </button>
+        <a href="/admin" class="btn btn-outline btn-sm" title="Abrir Painel de Gestão">
+          ⚙️ Gestão
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section class="hero">
+    <div class="container hero-inner">
+      <div class="hero-copy">
+        <span class="pill">🌿 Lavagem Automotiva Ecológica no Conforto de Casa</span>
+        <h1>Seu carro impecável na porta de casa ou do trabalho, sem fila.</h1>
+        <p>
+          Nossa unidade móvel vai até você em <strong>Belém e Ananindeua</strong> com produtos profissionais
+          <strong>Vonixx &amp; Cadillac</strong> e lavagem técnica que protege a pintura contra o sol e a chuva amazônica.
+        </p>
+        <div class="hero-highlights">
+          <div class="highlight-chip">⚡ Confirmação imediata via Pix</div>
+          <div class="highlight-chip">🏢 Atendemos casas, prédios e empresas</div>
+          <div class="highlight-chip">💧 Requer 1 torneira + 1 tomada 110V</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Content -->
+  <main class="container main-layout">
+    <!-- BOOKING FORM VIEW -->
+    <div id="booking-view" class="booking-grid">
+      <form id="booking-form" class="form-column" novalidate>
+        <!-- Step 1: Categoria e Serviço Base -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">1</span>
+            <div>
+              <h2>Escolha o porte do veículo e o serviço</h2>
+              <p>Recomendamos a opção com Cera para máxima proteção contra o sol e a chuva de Belém.</p>
+            </div>
+          </div>
+
+          <div class="category-toggle" role="tablist" aria-label="Categoria do veículo">
+            <button type="button" class="cat-btn active" data-category="hatch_sedan" role="tab" aria-selected="true">
+              <span class="cat-icon">🚗</span>
+              <span>
+                <strong>Hatch / Sedan</strong>
+                <small>Onix, HB20, Corolla, Civic, Polo...</small>
+              </span>
+            </button>
+            <button type="button" class="cat-btn" data-category="suv_picape" role="tab" aria-selected="false">
+              <span class="cat-icon">🚙</span>
+              <span>
+                <strong>SUV / Picape</strong>
+                <small>Creta, Compass, Hilux, Toro, Tracker...</small>
+              </span>
+            </button>
+          </div>
+
+          <div id="base-services-list" class="service-cards" aria-live="polite">
+            <div class="skeleton-card">Carregando serviços...</div>
+          </div>
+        </section>
+
+        <!-- Step 2: Serviços Adicionais -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">2</span>
+            <div>
+              <h2>Turbine o cuidado do seu carro <span class="optional-tag">Opcional</span></h2>
+              <p>Adicionais aplicados no mesmo atendimento com produtos profissionais.</p>
+            </div>
+          </div>
+
+          <div id="extra-services-list" class="extras-grid"></div>
+        </section>
+
+        <!-- Step 3: Data e Horário -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">3</span>
+            <div>
+              <h2>Data e horário do atendimento</h2>
+              <p>Para hoje, exigimos no mínimo 2 horas de antecedência (fuso Belém UTC-3).</p>
+            </div>
+          </div>
+
+          <div class="date-controls">
+            <div class="quick-dates" id="quick-dates"></div>
+            <div class="field-group date-input-wrap">
+              <label for="service-date">Ou escolha outra data</label>
+              <input type="date" id="service-date" name="data" required />
+            </div>
+          </div>
+
+          <div id="slots-status-banner" class="info-banner hidden"></div>
+          <div id="slots-grid" class="slots-grid" aria-live="polite"></div>
+        </section>
+
+        <!-- Step 4: Dados do Cliente e Veículo -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">4</span>
+            <div>
+              <h2>Onde vamos lavar o seu carro?</h2>
+              <p>Enviaremos as atualizações e aviso de saída do lavador direto no seu WhatsApp.</p>
+            </div>
+          </div>
+
+          <div class="form-fields">
+            <div class="field-group">
+              <label for="cliente-nome">Nome completo *</label>
+              <input type="text" id="cliente-nome" name="clienteNome" placeholder="Ex: Rafael Oliveira" autocomplete="name" required />
+            </div>
+
+            <div class="field-group">
+              <label for="cliente-whats">WhatsApp com DDD *</label>
+              <input type="tel" id="cliente-whats" name="clienteWhats" placeholder="(91) 99999-9999" autocomplete="tel" required />
+            </div>
+
+            <div class="field-group full-width">
+              <label for="endereco">Endereço completo (Belém ou Ananindeua) *</label>
+              <input type="text" id="endereco" name="endereco" placeholder="Rua, número, bairro, condomínio / ponto de referência" autocomplete="street-address" required />
+            </div>
+
+            <div class="field-group">
+              <label for="veiculo">Modelo e cor do veículo *</label>
+              <input type="text" id="veiculo" name="veiculo" placeholder="Ex: Hyundai Creta Prata" required />
+            </div>
+
+            <div class="field-group">
+              <label for="placa">Placa do veículo *</label>
+              <input type="text" id="placa" name="placa" placeholder="Ex: QVA-4B12" maxlength="8" required />
+            </div>
+          </div>
+
+          <label class="requirement-check">
+            <input type="checkbox" id="confirm-utilities" required />
+            <span>
+              <strong>Confirmo que o local possui 1 ponto de água (torneira) e 1 tomada 110V</strong> acessíveis para o lavador (garagem, área de lavagem do condomínio ou empresa).
+            </span>
+          </label>
+        </section>
+
+        <!-- Step 5: Cupom de Desconto -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">5</span>
+            <div>
+              <h2>Cupom promocional <span class="optional-tag">Opcional</span></h2>
+              <p id="coupon-hint">Possui um cupom? Valide em tempo real antes de gerar o Pix.</p>
+            </div>
+          </div>
+
+          <div class="coupon-row">
+            <input type="text" id="coupon-input" placeholder="Digite o código (ex: ECO10)" autocomplete="off" />
+            <button type="button" id="apply-coupon-btn" class="btn btn-secondary">Aplicar</button>
+          </div>
+          <p id="coupon-feedback" class="feedback-msg hidden" aria-live="polite"></p>
+        </section>
+
+        <div id="form-error-box" class="error-banner hidden" role="alert"></div>
+
+        <!-- Mobile Submit Button (inside flow) -->
+        <div class="mobile-submit-wrap">
+          <button type="submit" id="submit-booking-btn-mobile" class="btn btn-primary btn-lg btn-block">
+            Gerar Pix e Reservar Horário
+          </button>
+        </div>
+      </form>
+
+      <!-- Desktop Sticky Summary Sidebar -->
+      <aside class="summary-column">
+        <div class="card summary-card">
+          <h3>Resumo do Pedido</h3>
+          <div id="summary-content" class="summary-details">
+            <p class="muted">Selecione o serviço para ver o resumo.</p>
+          </div>
+
+          <div class="summary-totals">
+            <div class="total-line">
+              <span>Subtotal</span>
+              <strong id="summary-subtotal">R$ 0,00</strong>
+            </div>
+            <div id="summary-discount-row" class="total-line discount hidden">
+              <span>Desconto (<span id="summary-coupon-code"></span>)</span>
+              <strong id="summary-discount">- R$ 0,00</strong>
+            </div>
+            <div class="total-line grand-total">
+              <span>Total no Pix</span>
+              <strong id="summary-total">R$ 0,00</strong>
+            </div>
+          </div>
+
+          <button type="button" id="submit-booking-btn-desktop" class="btn btn-primary btn-lg btn-block">
+            Gerar Pix e Reservar Horário
+          </button>
+
+          <div id="washer-preview-box" class="washer-mini hidden">
+            <div class="washer-avatar" id="preview-washer-avatar">CE</div>
+            <div>
+              <small>Unidade móvel atendendo hoje</small>
+              <strong id="preview-washer-name">Carlos Eduardo</strong>
+              <span id="preview-washer-moto">Honda Fan 125 Preta</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- PIX PAYMENT VIEW -->
+    <section id="pix-view" class="pix-wrapper hidden" aria-live="polite">
+      <div class="card pix-card">
+        <div class="pix-header">
+          <span class="pill pill-amber" id="pix-status-pill">⏳ Aguardando pagamento Pix...</span>
+          <h2>Finalize com Pix para confirmar sua reserva</h2>
+          <p>
+            Ordem de Serviço <strong id="pix-os-code">EJ-000000-0000</strong> •
+            Atualizamos automaticamente assim que o pagamento cair!
+          </p>
+        </div>
+
+        <div class="pix-grid">
+          <div class="pix-qr-box">
+            <img id="pix-qr-img" alt="QR Code Pix Eco Jato Delivery" />
+            <div class="pix-amount-tag">
+              Valor exato: <strong id="pix-amount">R$ 0,00</strong>
+            </div>
+          </div>
+
+          <div class="pix-instructions">
+            <label for="pix-code-textarea">Código Pix Copia e Cola</label>
+            <textarea id="pix-code-textarea" rows="4" readonly></textarea>
+            <button type="button" id="copy-pix-btn" class="btn btn-primary btn-block">
+              📋 Copiar Código Pix
+            </button>
+            <p id="copy-feedback" class="copy-toast hidden">✅ Código Pix copiado! Abra o app do seu banco para pagar.</p>
+
+            <div class="washer-assigned-box">
+              <div class="washer-avatar lg" id="pix-washer-avatar">CE</div>
+              <div>
+                <small>Lavador Designado</small>
+                <strong id="pix-washer-name">Carlos Eduardo</strong>
+                <span id="pix-washer-moto">Honda Fan 125 Preta • QVA-4B12</span>
+              </div>
+            </div>
+
+            <div id="pix-booking-recap" class="recap-box"></div>
+
+            <div id="demo-confirm-wrap" class="demo-confirm-box hidden">
+              <p><strong>Modo Demo ativo:</strong> teste o fluxo completo pós-pagamento (Planilha + Meta 50 + Google Agenda + E-mail + WhatsApp).</p>
+              <button type="button" id="simulate-pix-paid-btn" class="btn btn-accent btn-block">
+                ⚡ Simular Pagamento Pix Confirmado
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pix-footer-actions">
+          <button type="button" id="new-booking-from-pix" class="btn btn-outline">
+            ← Voltar / Novo Agendamento
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONFIRMED VIEW -->
+    <section id="confirmed-view" class="pix-wrapper hidden" aria-live="polite">
+      <div class="card confirmed-card">
+        <div class="confirmed-icon">✅</div>
+        <h2>Pagamento confirmado e lavagem agendada!</h2>
+        <p class="confirmed-subtitle">
+          Tudo certo com a OS <strong id="confirmed-os-code"></strong>. Enviamos o comprovante no seu WhatsApp e avisaremos quando o lavador sair a caminho!
+        </p>
+
+        <div id="confirmed-details" class="confirmed-details"></div>
+
+        <div class="confirmed-reminder">
+          💧 <strong>Lembrete rápido:</strong> deixe 1 ponto de água (torneira) e 1 tomada 110V acessíveis no horário combinado.
+        </div>
+
+        <button type="button" id="start-another-booking-btn" class="btn btn-primary btn-lg">
+          Fazer Novo Agendamento
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Sticky Mobile Bottom Bar -->
+  <div id="mobile-sticky-bar" class="mobile-sticky-bar">
+    <div>
+      <small>Total no Pix</small>
+      <strong id="mobile-bar-total">R$ 0,00</strong>
+    </div>
+    <button type="button" id="mobile-bar-cta" class="btn btn-primary">
+      Gerar Pix →
+    </button>
+  </div>
+
+  <!-- WhatsApp Consultative AI Agent Simulator Drawer (Demo Mode) -->
+  <div id="chat-drawer" class="chat-drawer hidden" role="dialog" aria-label="Simulador Agente WhatsApp IA">
+    <div class="chat-header">
+      <div>
+        <strong>🤖 Agente WhatsApp — Eco Jato</strong>
+        <small>Teste o funil consultivo, objeções e geração de Pix</small>
+      </div>
+      <button type="button" id="close-chat-btn" class="icon-close" aria-label="Fechar">✕</button>
+    </div>
+    <div id="chat-messages" class="chat-messages">
+      <div class="chat-bubble bot">
+        Olá! Digite como se fosse um cliente no WhatsApp (ex.: <em>"Oi, quero lavar meu Creta no Umarizal"</em>, <em>"Está caro"</em>, <em>"Quais horários amanhã?"</em>).
+      </div>
+    </div>
+    <form id="chat-form" class="chat-input-bar">
+      <input type="text" id="chat-input" placeholder="Digite sua mensagem..." autocomplete="off" />
+      <button type="submit" class="btn btn-primary btn-sm">Enviar</button>
+    </form>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p><strong>Eco Jato Delivery</strong> • Lavagem Automotiva Ecológica em Belém e Ananindeua, PA</p>
+      <p class="muted">
+        Produtos automotivos profissionais Vonixx &amp; Cadillac • Pagamento seguro via Mercado Pago Pix •
+        <a href="/admin" style="color: inherit; text-decoration: underline;">Painel do Gestor</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

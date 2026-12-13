@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#062B22" />
+  <title>Painel Gestor — Eco Jato Delivery</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/admin.css" />
+</head>
+<body>
+  <!-- LOGIN GATE -->
+  <div id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">💧</div>
+        <div>
+          <h1>Eco Jato Delivery</h1>
+          <p>Painel de Gestão Operacional</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="login-form">
+        <div class="field">
+          <label for="admin-password">Senha do Gestor</label>
+          <input
+            type="password"
+            id="admin-password"
+            placeholder="Digite sua senha de acesso"
+            autocomplete="current-password"
+            required
+          />
+        </div>
+
+        <div id="demo-login-hint" class="demo-hint hidden">
+          <span>Modo Demo ativo — senha padrão: <strong id="demo-password-text">ecojato2026</strong></span>
+          <button type="button" id="fill-demo-pass-btn" class="link-btn">Preencher</button>
+        </div>
+
+        <div id="login-error" class="alert-error hidden"></div>
+
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block btn-lg">
+          Entrar no Painel
+        </button>
+      </form>
+
+      <div class="login-footer">
+        <a href="/" class="muted-link">← Voltar para o site de agendamentos</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN DASHBOARD SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- SIDEBAR -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark sm">💧</div>
+          <div>
+            <strong>Eco Jato</strong>
+            <small>Painel Gestor</small>
+          </div>
+        </div>
+        <button id="close-sidebar-btn" class="icon-btn mobile-only" aria-label="Fechar menu">✕</button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Navegação do painel">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-icon">📊</span>
+          <span>Visão Geral</span>
+        </button>
+        <button class="nav-item" data-tab="bookings">
+          <span class="nav-icon">📅</span>
+          <span>Agendamentos</span>
+          <span id="nav-badge-bookings" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="blocks">
+          <span class="nav-icon">🚫</span>
+          <span>Bloqueios</span>
+          <span id="nav-badge-blocks" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="coupons">
+          <span class="nav-icon">🏷️</span>
+          <span>Cupons</span>
+        </button>
+        <button class="nav-item" data-tab="washers">
+          <span class="nav-icon">🛵</span>
+          <span>Lavadores</span>
+        </button>
+        <button class="nav-item" data-tab="customers">
+          <span class="nav-icon">👥</span>
+          <span>Clientes (CRM)</span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <span class="nav-icon">🔌</span>
+          <span>Operação &amp; Logs</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="/" class="sidebar-link" target="_blank" rel="noopener">
+          <span>🌐</span> Abrir Site Público
+        </a>
+        <button id="logout-btn" class="sidebar-link danger">
+          <span>🚪</span> Sair do Painel
+        </button>
+      </div>
+    </aside>
+
+    <!-- CONTENT AREA -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only" aria-label="Abrir menu">☰</button>
+          <div>
+            <h2 id="page-title">Visão Geral</h2>
+            <p id="page-subtitle" class="topbar-sub">Carregando indicadores...</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span id="mode-pill" class="mode-pill">Modo Demo</span>
+          <label class="month-picker" title="Mês de referência dos KPIs e Meta 50">
+            <span>Mês:</span>
+            <input type="month" id="global-month-input" />
+          </label>
+          <button id="refresh-all-btn" class="btn btn-outline btn-sm" title="Recarregar dados">
+            🔄 Atualizar
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB 1: OVERVIEW -->
+        <section id="tab-overview" class="tab-panel active">
+          <div id="stale-alert-banner" class="alert-banner hidden">
+            <div>
+              <strong>⏳ Pix pendentes expirados detectados!</strong>
+              <span id="stale-alert-text">Existem agendamentos aguardando pagamento há mais de 30 minutos travando horários na agenda.</span>
+            </div>
+            <button id="overview-expire-stale-btn" class="btn btn-warning btn-sm">
+              ⚡ Liberar Horários Agora
+            </button>
+          </div>
+
+          <div id="kpi-grid" class="kpi-grid"></div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Faturamento e Volume Diário</h3>
+                  <small>Lavagens confirmadas (verde) e pendentes (âmbar) por data</small>
+                </div>
+              </div>
+              <div id="daily-chart" class="bar-chart"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Termômetro Meta 50 (Comissões)</h3>
+                  <small>1ª a 50ª = Salário Fixo • A partir da 51ª = Comissão Integral</small>
+                </div>
+                <button class="link-btn" data-jump-tab="washers">Gerenciar →</button>
+              </div>
+              <div id="overview-washer-progress" class="stack-list"></div>
+            </div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Mix de Serviços &amp; Upsell de Extras</h3>
+                  <small>Desempenho dos serviços confirmados no mês</small>
+                </div>
+              </div>
+              <div id="overview-services-breakdown" class="stack-list"></div>
+              <div class="divider"></div>
+              <h4 class="sub-heading">Adesão aos Adicionais (Extras)</h4>
+              <div id="overview-extras-breakdown" class="stack-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Agenda de Hoje</h3>
+                  <small id="today-agenda-subtitle">Atendimentos ativos de hoje</small>
+                </div>
+                <button class="link-btn" data-jump-tab="bookings">Ver todos →</button>
+              </div>
+              <div id="overview-today-list" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: AGENDAMENTOS -->
+        <section id="tab-bookings" class="tab-panel">
+          <div class="section-toolbar">
+            <div class="filters-row">
+              <input type="search" id="filter-search" placeholder="Buscar OS, cliente, placa, bairro, veículo..." />
+              <select id="filter-status">
+                <option value="todos">Todos os status</option>
+                <option value="aguardando_pagamento">⏳ Aguardando Pix</option>
+                <option value="confirmado">✅ Confirmado</option>
+                <option value="em_deslocamento">🛵 Em Deslocamento</option>
+                <option value="concluido">🏁 Concluído</option>
+                <option value="cancelado">❌ Cancelado</option>
+              </select>
+              <select id="filter-washer">
+                <option value="TODOS">Todos os lavadores</option>
+              </select>
+              <input type="date" id="filter-date" title="Filtrar por data específica" />
+              <button id="clear-filters-btn" class="btn btn-ghost btn-sm">Limpar</button>
+            </div>
+
+            <div class="actions-row">
+              <button id="expire-stale-btn" class="btn btn-outline btn-sm" title="Cancela OS aguardando pagamento há mais de 30 min">
+                🧹 Liberar Pix &gt;30m
+              </button>
+              <button id="export-csv-btn" class="btn btn-outline btn-sm">
+                ⬇️ Exportar CSV
+              </button>
+              <button id="open-new-booking-btn" class="btn btn-primary btn-sm">
+                + Novo Agendamento
+              </button>
+            </div>
+          </div>
+
+          <div class="card table-card">
+            <div class="table-meta">
+              <span id="bookings-count-label">0 agendamentos</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>OS / Data</th>
+                    <th>Cliente &amp; Local</th>
+                    <th>Veículo &amp; Serviço</th>
+                    <th>Unidade</th>
+                    <th>Valor</th>
+                    <th>Status</th>
+                    <th>Ações Operacionais</th>
+                  </tr>
+                </thead>
+                <tbody id="bookings-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: BLOQUEIOS DE DIAS E HORÁRIOS -->
+        <section id="tab-blocks" class="tab-panel">
+          <div class="two-col-grid blocks-layout">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Grade Visual de Bloqueio (Dia &amp; Horário)</h3>
+                  <small>Selecione a data e clique em um período ou horário individual para bloquear/liberar na hora</small>
+                </div>
+              </div>
+
+              <div class="block-date-bar">
+                <div class="quick-date-btns" id="block-quick-dates"></div>
+                <input type="date" id="block-date-picker" />
+              </div>
+
+              <div class="field inline-reason">
+                <label for="block-reason-input">Motivo padrão do bloqueio</label>
+                <input type="text" id="block-reason-input" placeholder="Ex: Chuva forte, manutenção moto, feriado, folga..." value="Bloqueio operacional" />
+              </div>
+
+              <div class="period-toggles">
+                <button type="button" id="toggle-dia-todo" class="period-btn" data-period="DIA_TODO">
+                  <strong>🚫 Dia Todo</strong>
+                  <span>Fecha 08:00 às 18:00</span>
+                </button>
+                <button type="button" id="toggle-manha" class="period-btn" data-period="MANHA">
+                  <strong>🌅 Manhã</strong>
+                  <span>08:00 • 09:30 • 11:00</span>
+                </button>
+                <button type="button" id="toggle-tarde" class="period-btn" data-period="TARDE">
+                  <strong>🌇 Tarde</strong>
+                  <span>13:30 • 15:00 • 16:30 • 18:00</span>
+                </button>
+              </div>
+
+              <h4 class="sub-heading">Horários Individuais do Dia <span id="block-day-label"></span></h4>
+              <div id="block-slots-grid" class="admin-slots-grid"></div>
+              <p class="helper-note">
+                💡 Dica: bloqueios por horário individual salvam o horário exato (ex.: <code>15:00</code>) na aba <code>Bloqueios</code> da planilha, mantendo 100% de compatibilidade com o Google Sheets.
+              </p>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Bloqueios Cadastrados</h3>
+                  <small>Todos os dias, períodos e horários bloqueados</small>
+                </div>
+              </div>
+              <div id="blocks-list" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: CUPONS -->
+        <section id="tab-coupons" class="tab-panel">
+          <div class="two-col-grid coupons-layout">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3 id="coupon-form-title">Novo Cupom Promocional</h3>
+                  <small>Validação em tempo real no site e no Agente IA WhatsApp</small>
+                </div>
+              </div>
+              <form id="coupon-form" class="stacked-form">
+                <div class="field">
+                  <label for="coupon-code">Código do Cupom *</label>
+                  <input type="text" id="coupon-code" placeholder="Ex: ECO10, PRIMEIRA20, VERAO15" required />
+                </div>
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="coupon-type">Tipo de Desconto *</label>
+                    <select id="coupon-type" required>
+                      <option value="PORCENTAGEM">Porcentagem (%)</option>
+                      <option value="FIXO">Valor Fixo (R$)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="coupon-value">Valor *</label>
+                    <input type="number" id="coupon-value" step="0.01" min="1" placeholder="10" required />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="coupon-status">Status inicial</label>
+                  <select id="coupon-status">
+                    <option value="ativo">Ativo</option>
+                    <option value="inativo">Inativo</option>
+                  </select>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Salvar Cupom</button>
+                  <button type="button" id="reset-coupon-form-btn" class="btn btn-ghost">Limpar</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Cupons &amp; Desempenho</h3>
+                  <small>Clique no status para ativar ou pausar instantaneamente</small>
+                </div>
+              </div>
+              <div id="coupons-list" class="stack-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: LAVADORES -->
+        <section id="tab-washers" class="tab-panel">
+          <div class="section-toolbar">
+            <div class="info-strip">
+              🛵 <strong>Capacidade automática da agenda:</strong> cada lavador <strong>ativo</strong> adiciona +1 atendimento simultâneo por horário (ex.: 2 lavadores ativos = 2 vagas por horário).
+            </div>
+            <button id="open-new-washer-btn" class="btn btn-primary btn-sm">
+              + Cadastrar Lavador
+            </button>
+          </div>
+
+          <div id="washers-grid" class="washers-grid"></div>
+        </section>
+
+        <!-- TAB 6: CLIENTES (CRM) -->
+        <section id="tab-customers" class="tab-panel">
+          <div class="section-toolbar">
+            <div class="filters-row">
+              <input type="search" id="customer-search" placeholder="Buscar cliente por nome, WhatsApp, veículo ou placa..." />
+              <label class="check-pill">
+                <input type="checkbox" id="filter-reactivation-only" />
+                <span>Somente clientes para reativar (15+ dias)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card table-card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Cliente</th>
+                    <th>Veículos / Placas</th>
+                    <th>Lavagens</th>
+                    <th>Total Gasto (LTV)</th>
+                    <th>Última Lavagem</th>
+                    <th>Reativação</th>
+                  </tr>
+                </thead>
+                <tbody id="customers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 7: OPERAÇÃO & LOGS -->
+        <section id="tab-logs" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Status das Integrações</h3>
+                <small>Diagnóstico em tempo real das chaves e serviços conectados</small>
+              </div>
+            </div>
+            <div id="integrations-grid" class="integrations-grid"></div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Feed de Notificações (WhatsApp &amp; E-mail)</h3>
+                  <small>Últimos disparos registrados pela plataforma</small>
+                </div>
+              </div>
+              <div id="logs-notifications" class="log-feed"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Eventos Google Agenda</h3>
+                  <small>Eventos gerados pós-confirmação Pix (com links blindados)</small>
+                </div>
+              </div>
+              <div id="logs-calendar" class="log-feed"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: NOVO AGENDAMENTO MANUAL -->
+  <div id="modal-new-booking" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-booking-title">
+    <div class="modal-card lg">
+      <div class="modal-head">
+        <h3 id="modal-booking-title">Novo Agendamento Manual</h3>
+        <button class="icon-btn" data-close-modal="modal-new-booking">✕</button>
+      </div>
+      <form id="new-booking-form" class="modal-body">
+        <div class="form-row-2">
+          <div class="field">
+            <label>Nome completo do cliente *</label>
+            <input type="text" name="clienteNome" required placeholder="Ex: João Silva" />
+          </div>
+          <div class="field">
+            <label>WhatsApp com DDD *</label>
+            <input type="tel" name="clienteWhats" required placeholder="(91) 99999-9999" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Endereço completo (Belém / Ananindeua) *</label>
+          <input type="text" name="endereco" required placeholder="Rua, número, bairro, condomínio..." />
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>Modelo e cor do veículo *</label>
+            <input type="text" name="veiculo" required placeholder="Ex: Corolla Prata" />
+          </div>
+          <div class="field">
+            <label>Placa *</label>
+            <input type="text" name="placa" required placeholder="QVA-4B12" maxlength="8" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>Serviço Base *</label>
+            <select name="servico" id="mb-service-select" required></select>
+          </div>
+          <div class="field">
+            <label>Lavador (opcional — automático se vazio)</label>
+            <select name="unidadeMoto" id="mb-washer-select"></select>
+          </div>
+        </div>
+        <div class="field">
+          <label>Extras Adicionais</label>
+          <div id="mb-extras-list" class="checkbox-grid"></div>
+        </div>
+        <div class="form-row-3">
+          <div class="field">
+            <label>Data *</label>
+            <input type="date" name="data" id="mb-date-input" required />
+          </div>
+          <div class="field">
+            <label>Horário Disponível *</label>
+            <select name="horario" id="mb-slot-select" required></select>
+          </div>
+          <div class="field">
+            <label>Cupom (opcional)</label>
+            <input type="text" name="cupom" placeholder="Ex: ECO10" />
+          </div>
+        </div>
+        <label class="check-box-row">
+          <input type="checkbox" name="markAsPaid" id="mb-mark-paid" />
+          <span><strong>Marcar como Já Pago</strong> — confirma a OS imediatamente, cria evento na Agenda e envia WhatsApp + E-mail</span>
+        </label>
+        <div id="mb-error" class="alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-new-booking">Cancelar</button>
+          <button type="submit" id="mb-submit-btn" class="btn btn-primary">Criar Agendamento</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EDITAR / REAGENDAR OS -->
+  <div id="modal-edit-booking" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-edit-booking-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-edit-booking-title">Reagendar / Editar OS</h3>
+        <button class="icon-btn" data-close-modal="modal-edit-booking">✕</button>
+      </div>
+      <form id="edit-booking-form" class="modal-body">
+        <input type="hidden" name="osCode" id="eb-os-code" />
+        <div class="form-row-2">
+          <div class="field">
+            <label>Data do Serviço</label>
+            <input type="date" name="data" id="eb-date" required />
+          </div>
+          <div class="field">
+            <label>Horário</label>
+            <select name="horario" id="eb-slot" required></select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>Lavador Designado</label>
+            <select name="unidadeMoto" id="eb-washer" required></select>
+          </div>
+          <div class="field">
+            <label>Status da OS</label>
+            <select name="statusOs" id="eb-status-os">
+              <option value="aguardando_pagamento">Aguardando Pagamento</option>
+              <option value="confirmado">Confirmado</option>
+              <option value="em_deslocamento">Em Deslocamento</option>
+              <option value="concluido">Concluído</option>
+              <option value="cancelado">Cancelado</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>Veículo</label>
+            <input type="text" name="veiculo" id="eb-veiculo" required />
+          </div>
+          <div class="field">
+            <label>Placa</label>
+            <input type="text" name="placa" id="eb-placa" required />
+          </div>
+        </div>
+        <div class="field">
+          <label>Endereço</label>
+          <input type="text" name="endereco" id="eb-endereco" required />
+        </div>
+        <div id="eb-error" class="alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-edit-booking">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Salvar Alterações</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CADASTRAR / EDITAR LAVADOR -->
+  <div id="modal-washer" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-washer-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-washer-title">Cadastrar Lavador / Unidade Móvel</h3>
+        <button class="icon-btn" data-close-modal="modal-washer">✕</button>
+      </div>
+      <form id="washer-form" class="modal-body">
+        <div class="form-row-2">
+          <div class="field">
+            <label>ID da Unidade (vazio = automático)</label>
+            <input type="text" name="ID_Moto" id="wf-id-moto" placeholder="Ex: MOTO-02" />
+          </div>
+          <div class="field">
+            <label>Status</label>
+            <select name="Status" id="wf-status">
+              <option value="ativo">Ativo (recebe agendamentos)</option>
+              <option value="inativo">Inativo (férias / afastado)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>Nome *</label>
+            <input type="text" name="Nome" id="wf-nome" required placeholder="Ex: Marcos" />
+          </div>
+          <div class="field">
+            <label>Sobrenome</label>
+            <input type="text" name="Sobrenome" id="wf-sobrenome" placeholder="Ex: Almeida" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label>WhatsApp / Telefone</label>
+            <input type="tel" name="Telefone" id="wf-telefone" placeholder="(91) 99999-0002" />
+          </div>
+          <div class="field">
+            <label>E-mail (recebe notificações de OS)</label>
+            <input type="email" name="Email" id="wf-email" placeholder="marcos@ecojatodelivery.com.br" />
+          </div>
+        </div>
+        <div class="form-row-3">
+          <div class="field">
+            <label>Modelo da Moto *</label>
+            <input type="text" name="Moto_Modelo" id="wf-moto" required placeholder="Honda CG 160" />
+          </div>
+          <div class="field">
+            <label>Cor</label>
+            <input type="text" name="Cor" id="wf-cor" placeholder="Vermelha" />
+          </div>
+          <div class="field">
+            <label>Placa</label>
+            <input type="text" name="Placa" id="wf-placa" placeholder="QVB-9C34" maxlength="8" />
+          </div>
+        </div>
+        <div class="field">
+          <label>URL da Foto (opcional)</label>
+          <input type="url" name="Foto_URL" id="wf-foto" placeholder="https://..." />
+        </div>
+        <div id="wf-error" class="alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-washer">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Salvar Lavador</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/admin.js"></script>
+</body>
+</html>
