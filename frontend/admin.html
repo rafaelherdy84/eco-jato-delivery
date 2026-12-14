@@ -119,6 +119,9 @@
             <small id="admin-user-email"></small>
           </div>
         </div>
+        <a href="/lavador" class="sidebar-link" target="_blank" rel="noopener">
+          <span>🛵</span> Abrir Painel Lavador
+        </a>
         <a href="/" class="sidebar-link" target="_blank" rel="noopener">
           <span>🌐</span> Abrir Site Público
         </a>
@@ -385,11 +388,16 @@
         <section id="tab-washers" class="tab-panel">
           <div class="section-toolbar">
             <div class="info-strip">
-              🛵 <strong>Capacidade automática da agenda:</strong> cada lavador <strong>ativo</strong> adiciona +1 atendimento simultâneo por horário (ex.: 2 lavadores ativos = 2 vagas por horário).
+              🛵 <strong>Capacidade automática &amp; Ciclo:</strong> cada lavador ativo soma +1 vaga/horário. O resumo diário é enviado automaticamente todo dia às <strong>07:50</strong> e o ciclo mensal fecha sempre no <strong>último dia útil</strong>.
             </div>
-            <button id="open-new-washer-btn" class="btn btn-primary btn-sm">
-              + Cadastrar Lavador
-            </button>
+            <div class="actions-row">
+              <button id="send-daily-briefing-btn" class="btn btn-outline btn-sm" title="Dispara o resumo de agendamentos de hoje no WhatsApp de todos os lavadores ativos">
+                ☀️ Enviar Resumo 07:50 Agora
+              </button>
+              <button id="open-new-washer-btn" class="btn btn-primary btn-sm">
+                + Cadastrar Lavador
+              </button>
+            </div>
           </div>
 
           <div id="washers-grid" class="washers-grid"></div>
@@ -660,6 +668,29 @@
           <button type="submit" class="btn btn-primary">Salvar Lavador</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: GALERIA DE FOTOS ANTES/DEPOIS DA OS -->
+  <div id="modal-os-photos" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-photos-title">
+    <div class="modal-card lg">
+      <div class="modal-head">
+        <div>
+          <h3 id="modal-photos-title">📸 Fotos da OS</h3>
+          <small id="modal-photos-subtitle" class="cell-sub"></small>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-os-photos">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="photos-modal-section">
+          <h4>Fotos ANTES (<span id="mp-before-count">0/4</span>)</h4>
+          <div id="mp-before-grid" class="admin-photo-grid"></div>
+        </div>
+        <div class="photos-modal-section">
+          <h4>Fotos DEPOIS (<span id="mp-after-count">0/4</span>)</h4>
+          <div id="mp-after-grid" class="admin-photo-grid"></div>
+        </div>
+      </div>
     </div>
   </div>
 

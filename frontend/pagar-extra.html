@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0D5C4A" />
+  <title>Pagamento de Serviço Extra — Eco Jato Delivery</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --em-950: #062b22;
+      --em-800: #0d5c4a;
+      --em-600: #109474;
+      --em-50: #f3faf7;
+      --border: #d7e5e0;
+      --ink: #0f2520;
+      --muted: #546e68;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Inter', system-ui, sans-serif;
+      background: linear-gradient(160deg, #062b22 0%, #0d5c4a 45%, #eef4f2 45%, #eef4f2 100%);
+      min-height: 100vh;
+      color: var(--ink);
+      padding: 20px 14px 40px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .checkout-card {
+      width: 100%;
+      max-width: 440px;
+      background: #fff;
+      border-radius: 22px;
+      padding: 24px 20px;
+      box-shadow: 0 20px 44px rgba(6, 43, 34, 0.18);
+      margin-top: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .brand-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: #e5f6f0;
+      display: grid;
+      place-items: center;
+      font-size: 22px;
+    }
+    h1 {
+      margin: 0;
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 19px;
+      color: var(--em-950);
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .status-box {
+      padding: 13px 14px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 14px;
+      text-align: center;
+      margin-bottom: 16px;
+    }
+    .status-box.pending {
+      background: #fffbeb;
+      color: #b45309;
+      border: 1px solid #fde68a;
+    }
+    .status-box.paid {
+      background: #dcfce7;
+      color: #166534;
+      border: 1px solid #86efac;
+    }
+    .status-box.error {
+      background: #fef2f2;
+      color: #dc2626;
+      border: 1px solid #fecaca;
+    }
+    .summary {
+      background: var(--em-50);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 16px;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .summary ul {
+      margin: 8px 0;
+      padding-left: 18px;
+    }
+    .total-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 10px;
+      margin-top: 10px;
+      border-top: 1px dashed #bfd5ce;
+      font-size: 16px;
+    }
+    .total-row strong {
+      font-size: 22px;
+      color: var(--em-800);
+    }
+    .qr-wrap {
+      text-align: center;
+      margin: 14px 0;
+    }
+    .qr-wrap img {
+      width: 220px;
+      height: 220px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 8px;
+      background: #fff;
+    }
+    .pix-code {
+      width: 100%;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #f8fbfa;
+      color: var(--ink);
+      resize: none;
+      margin-bottom: 10px;
+    }
+    .btn {
+      width: 100%;
+      padding: 14px 16px;
+      border: none;
+      border-radius: 12px;
+      background: var(--em-800);
+      color: #fff;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn.secondary {
+      background: #d97706;
+      margin-top: 8px;
+    }
+    .hidden { display: none !important; }
+    .footer-note {
+      margin-top: 16px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .footer-note a { color: var(--em-800); font-weight: 700; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="checkout-card">
+    <div class="brand">
+      <div class="brand-icon">💧</div>
+      <div>
+        <h1>Eco Jato Delivery</h1>
+        <p class="subtitle">Pagamento Seguro via Pix • Serviço Extra</p>
+      </div>
+    </div>
+
+    <div id="extra-status-box" class="status-box pending">⏳ Carregando dados do pagamento...</div>
+
+    <div id="extra-content" class="hidden">
+      <div class="summary">
+        <div>Olá, <strong id="ex-client-name">Cliente</strong>!</div>
+        <div id="ex-vehicle-line" style="color:#546e68; font-size:13px;"></div>
+        <ul id="ex-items-list"></ul>
+        <div class="total-row">
+          <span>Total a pagar via Pix</span>
+          <strong id="ex-total-value">R$ 0,00</strong>
+        </div>
+      </div>
+
+      <div id="ex-pix-section">
+        <div class="qr-wrap">
+          <img id="ex-qr-img" alt="QR Code Pix" />
+        </div>
+        <textarea id="ex-pix-code" class="pix-code" rows="3" readonly></textarea>
+        <button type="button" id="ex-copy-btn" class="btn">📋 Copiar Código Pix Copia e Cola</button>
+        <button type="button" id="ex-demo-pay-btn" class="btn secondary hidden">⚡ [Modo Demo] Simular Pagamento Pix</button>
+      </div>
+    </div>
+
+    <div class="footer-note">
+      Pagamento confirmado automaticamente pelo Mercado Pago.<br />
+      <a href="/">Ir para o site Eco Jato Delivery</a>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const API_BASE = String(window.__ECOJATO_BASE__ || '').replace(/\/+$/, '');
+      const parts = window.location.pathname.replace(/\/+$/, '').split('/');
+      const extraId = decodeURIComponent(parts[parts.length - 1] || '').toUpperCase();
+      let pollTimer = null;
+
+      const $ = (id) => document.getElementById(id);
+      const formatBRL = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+      async function loadExtra() {
+        try {
+          const res = await fetch(`${API_BASE}/api/public/extras/${encodeURIComponent(extraId)}`);
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Cobrança não encontrada.');
+
+          const ex = data.extra;
+          $('extra-content').classList.remove('hidden');
+          $('ex-client-name').textContent = ex.clientePrimeiroNome || 'Cliente';
+          $('ex-vehicle-line').textContent = ex.veiculo
+            ? `OS ${ex.osCode} • ${ex.veiculo}${ex.placa ? ` (${ex.placa})` : ''}`
+            : `OS ${ex.osCode}`;
+          $('ex-items-list').innerHTML = (ex.extras || [])
+            .map((name) => `<li>${name.replace(/</g, '&lt;')}</li>`)
+            .join('');
+          $('ex-total-value').textContent = formatBRL(ex.valorTotal);
+
+          const statusBox = $('extra-status-box');
+          if (ex.statusPagamento === 'pago') {
+            statusBox.className = 'status-box paid';
+            statusBox.textContent = '✅ Serviço Extra pago e confirmado! Nosso lavador já foi avisado.';
+            $('ex-pix-section').classList.add('hidden');
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+          } else {
+            statusBox.className = 'status-box pending';
+            statusBox.textContent = '⏳ Aguardando pagamento via Pix...';
+            $('ex-pix-section').classList.remove('hidden');
+            if (ex.qrCodeBase64) {
+              $('ex-qr-img').src = ex.qrCodeBase64.startsWith('data:')
+                ? ex.qrCodeBase64
+                : `data:image/png;base64,${ex.qrCodeBase64}`;
+            }
+            $('ex-pix-code').value = ex.pixCopiaCola || '';
+            $('ex-demo-pay-btn').classList.toggle('hidden', !data.demoMode);
+          }
+        } catch (err) {
+          const statusBox = $('extra-status-box');
+          statusBox.className = 'status-box error';
+          statusBox.textContent = err.message || 'Erro ao carregar link de pagamento.';
+        }
+      }
+
+      $('ex-copy-btn').addEventListener('click', async () => {
+        const code = $('ex-pix-code').value;
+        if (!code) return;
+        await navigator.clipboard.writeText(code);
+        $('ex-copy-btn').textContent = '✅ Código Pix Copiado!';
+        setTimeout(() => {
+          $('ex-copy-btn').textContent = '📋 Copiar Código Pix Copia e Cola';
+        }, 2600);
+      });
+
+      $('ex-demo-pay-btn').addEventListener('click', async () => {
+        await fetch(`${API_BASE}/api/demo/confirm-extra-pix/${encodeURIComponent(extraId)}`, {
+          method: 'POST',
+        });
+        await loadExtra();
+      });
+
+      loadExtra();
+      pollTimer = setInterval(loadExtra, 4000);
+    })();
+  </script>
+</body>
+</html>

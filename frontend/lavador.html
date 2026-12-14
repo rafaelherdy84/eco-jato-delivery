@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="theme-color" content="#0D5C4A" />
+  <title>Painel do Lavador — Eco Jato Delivery</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/lavador.css" />
+</head>
+<body>
+  <!-- LOGIN SCREEN -->
+  <div id="washer-login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">🛵</div>
+        <div>
+          <h1>Eco Jato Delivery</h1>
+          <p>Painel Operacional do Lavador</p>
+        </div>
+      </div>
+
+      <p class="login-intro">
+        Entre com seu WhatsApp cadastrado para ver sua agenda, enviar fotos antes/depois, gerar Pix de extras e acompanhar suas comissões.
+      </p>
+
+      <div id="magic-loading-box" class="info-banner hidden">
+        ⏳ Validando seu acesso direto...
+      </div>
+
+      <form id="washer-otp-request-form" class="stacked-form">
+        <div class="field">
+          <label for="login-phone">Seu WhatsApp cadastrado (com DDD)</label>
+          <input
+            type="tel"
+            id="login-phone"
+            placeholder="(91) 99999-0001"
+            autocomplete="tel"
+            required
+          />
+        </div>
+        <button type="submit" id="btn-request-otp" class="btn btn-primary btn-block btn-lg">
+          📲 Receber Código no WhatsApp
+        </button>
+      </form>
+
+      <form id="washer-otp-verify-form" class="stacked-form hidden">
+        <div class="info-banner">
+          Enviamos um código de 4 dígitos para o WhatsApp de <strong id="otp-washer-name">você</strong>.
+          <div id="otp-demo-hint" class="demo-code-hint hidden"></div>
+        </div>
+        <div class="field">
+          <label for="login-otp">Código de 4 dígitos</label>
+          <input
+            type="text"
+            id="login-otp"
+            inputmode="numeric"
+            pattern="[0-9]{4}"
+            maxlength="4"
+            placeholder="0000"
+            class="otp-input"
+            required
+          />
+        </div>
+        <button type="submit" id="btn-verify-otp" class="btn btn-primary btn-block btn-lg">
+          ✅ Entrar no Painel (fica logado 7 dias)
+        </button>
+        <button type="button" id="btn-change-phone" class="btn btn-ghost btn-block">
+          ← Trocar número
+        </button>
+      </form>
+
+      <div id="washer-login-error" class="alert-error hidden"></div>
+
+      <div class="login-footer">
+        <a href="/" class="muted-link">← Site Eco Jato Delivery</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN WASHER APP -->
+  <div id="washer-app" class="washer-app hidden">
+    <header class="washer-topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark sm">🛵</div>
+        <div class="topbar-titles">
+          <strong id="washer-name-label">Lavador</strong>
+          <small id="washer-moto-label">MOTO-01</small>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" id="btn-refresh-washer" class="icon-btn" title="Atualizar dados">🔄</button>
+        <button type="button" id="btn-logout-washer" class="icon-btn" title="Sair">🚪</button>
+      </div>
+    </header>
+
+    <main class="washer-main">
+      <!-- TAB 1: AGENDA -->
+      <section id="view-schedule" class="tab-view active">
+        <div class="section-head">
+          <div>
+            <h2>Agenda de Hoje</h2>
+            <p id="schedule-today-date" class="sub-text">Carregando...</p>
+          </div>
+          <span id="today-count-badge" class="pill-count">0 hoje</span>
+        </div>
+
+        <div id="schedule-today-list" class="os-list"></div>
+
+        <div class="section-head spaced">
+          <div>
+            <h2>Próximos Agendamentos</h2>
+            <p class="sub-text">Lavagens já confirmadas para os próximos dias</p>
+          </div>
+          <span id="upcoming-count-badge" class="pill-count muted">0</span>
+        </div>
+        <div id="schedule-upcoming-list" class="os-list"></div>
+
+        <details class="recent-details">
+          <summary>Histórico recente (últimas lavagens)</summary>
+          <div id="schedule-recent-list" class="os-list" style="margin-top: 12px;"></div>
+        </details>
+      </section>
+
+      <!-- TAB 2: CICLO & COMISSÕES -->
+      <section id="view-cycle" class="tab-view">
+        <div class="cycle-header-bar">
+          <div>
+            <h2>Ciclo Mensal &amp; Ganhos</h2>
+            <p id="cycle-period-badge" class="sub-text">Fecha sempre no último dia útil</p>
+          </div>
+          <input type="month" id="cycle-month-input" class="month-input" aria-label="Selecionar ciclo mensal" />
+        </div>
+
+        <div class="commission-hero">
+          <div class="commission-hero-label">Total de Comissões no Ciclo</div>
+          <div id="cycle-total-commission" class="commission-hero-value">R$ 0,00</div>
+          <div class="commission-split">
+            <div class="split-box">
+              <span>Lavagens (51ª+)</span>
+              <strong id="cycle-wash-commission">R$ 0,00</strong>
+            </div>
+            <div class="split-box highlight">
+              <span>Extras em Campo (imediato)</span>
+              <strong id="cycle-extra-commission">R$ 0,00</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <div class="meta-top">
+            <div>
+              <strong>Meta Mensal (Salário Fixo → Comissão)</strong>
+              <div id="cycle-meta-sub" class="sub-text">Carregando...</div>
+            </div>
+            <strong id="cycle-meta-label" class="meta-count">0/50</strong>
+          </div>
+          <div class="progress-track">
+            <div id="cycle-meta-bar" class="progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="meta-footnote">
+            ✨ Extras vendidos por você pelo painel rendem comissão imediata desde a 1ª lavagem!
+          </div>
+        </div>
+
+        <div class="card-box">
+          <div class="box-title-row">
+            <h3>Extras Gerados no Ciclo</h3>
+            <span id="cycle-extras-count" class="pill-count muted">0</span>
+          </div>
+          <div id="cycle-extras-list" class="compact-list"></div>
+        </div>
+
+        <div class="card-box">
+          <div class="box-title-row">
+            <h3>Serviços do Ciclo</h3>
+            <span id="cycle-bookings-count" class="pill-count muted">0</span>
+          </div>
+          <div id="cycle-bookings-list" class="compact-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BOTTOM NAVIGATION -->
+    <nav class="bottom-nav" aria-label="Navegação do lavador">
+      <button type="button" class="bnav-btn active" data-washer-tab="schedule">
+        <span class="bnav-icon">📅</span>
+        <span>Minha Agenda</span>
+      </button>
+      <button type="button" class="bnav-btn" data-washer-tab="cycle">
+        <span class="bnav-icon">💰</span>
+        <span>Ciclo &amp; Ganhos</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- MODAL: VENDER EXTRA / GERAR PIX -->
+  <div id="modal-extra-pix" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="extra-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div>
+          <h3 id="extra-modal-title">✨ Vender Extra &amp; Gerar Pix</h3>
+          <p id="extra-modal-os-info" class="sub-text"></p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-extra-modal">✕</button>
+      </div>
+
+      <div id="extra-select-view" class="modal-body">
+        <p class="modal-tip">
+          Selecione os serviços extras fechados no local. Sua comissão cai na hora assim que o cliente pagar o Pix!
+        </p>
+
+        <div id="extra-catalog-list" class="extra-catalog-list"></div>
+
+        <div class="extra-summary-bar">
+          <div>
+            <small>Total Cliente (Pix)</small>
+            <strong id="extra-sum-price">R$ 0,00</strong>
+          </div>
+          <div class="right">
+            <small>Sua Comissão Imediata</small>
+            <strong id="extra-sum-commission" class="comm-highlight">+R$ 0,00</strong>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="extra-send-wa" checked />
+          <span>Enviar link + Pix Copia e Cola no WhatsApp do cliente automaticamente</span>
+        </label>
+
+        <div id="extra-modal-error" class="alert-error hidden"></div>
+
+        <button type="button" id="btn-generate-extra-pix" class="btn btn-primary btn-block btn-lg" disabled>
+          ⚡ Gerar Link &amp; QR Code Pix
+        </button>
+      </div>
+
+      <div id="extra-pix-result" class="modal-body hidden">
+        <div id="extra-pix-status-banner" class="pix-status-banner pending">
+          ⏳ Aguardando pagamento Pix do cliente...
+        </div>
+
+        <div class="pix-qr-card">
+          <img id="extra-qr-img" alt="QR Code Pix do Extra" class="pix-qr-img" />
+          <div id="extra-result-details" class="pix-result-details"></div>
+        </div>
+
+        <div class="pix-actions-stack">
+          <button type="button" id="btn-copy-extra-pix" class="btn btn-primary btn-block">
+            📋 Copiar Pix Copia e Cola
+          </button>
+          <button type="button" id="btn-copy-extra-link" class="btn btn-outline btn-block">
+            🔗 Copiar Link de Pagamento
+          </button>
+          <button type="button" id="btn-resend-extra-wa" class="btn btn-outline btn-block">
+            📲 Enviar no WhatsApp do Cliente
+          </button>
+          <button type="button" id="btn-demo-pay-extra" class="btn btn-warning btn-block hidden">
+            ⚡ [Demo] Simular Pagamento Pix do Extra
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PHOTO LIGHTBOX -->
+  <div id="modal-photo-preview" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="photo-lightbox">
+      <div class="lightbox-top">
+        <span id="lightbox-caption">Foto da OS</span>
+        <button type="button" class="icon-btn" id="btn-close-lightbox">✕</button>
+      </div>
+      <img id="lightbox-img" alt="Foto do veículo" />
+    </div>
+  </div>
+
+  <!-- HIDDEN FILE INPUT FOR CAMERA/GALLERY -->
+  <input type="file" id="photo-file-input" accept="image/*" capture="environment" class="hidden" />
+
+  <!-- TOAST -->
+  <div id="washer-toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/lavador.js"></script>
+</body>
+</html>

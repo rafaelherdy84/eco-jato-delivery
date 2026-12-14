@@ -1,11 +1,20 @@
-import { formatBRL } from '../config/catalog.js';
+import { env } from '../config/env.js';
+import {
+  INACTIVE_BOOKING_STATUSES,
+  formatBRL,
+  resolveExtraService,
+  type ExtraService,
+} from '../config/catalog.js';
 import { formatISOToBR } from '../utils/dateNormalizer.js';
 import {
+  REQUIRED_PHOTOS_PER_STAGE,
   sheetsService,
   type AgendamentoRecord,
   type CommissionCalculation,
   type CreateBookingInput,
   type LavadorRecord,
+  type OsPhotoSummary,
+  type WasherExtraChargeRecord,
 } from './sheetsService.js';
 import { mercadoPagoService, type PixPaymentResult } from './mercadopago.js';
 import { calendarService, type CalendarEventResult } from './calendarService.js';
@@ -142,6 +151,11 @@ export async function confirmPaymentAndDispatch(params: {
       washer: confirmation.washer,
       commission: confirmation.commission,
     }),
+    notificationService.notifyWasherNewBookingWhatsApp({
+      record: confirmation.record,
+      washer: confirmation.washer,
+      commission: confirmation.commission,
+    }),
     notificationService.notifyCustomerPaymentConfirmed({
       record: confirmation.record,
       washer: confirmation.washer,
@@ -157,9 +171,23 @@ export async function confirmPaymentAndDispatch(params: {
   };
 }
 
+export class PhotosRequiredError extends Error {
+  public readonly code = 'PHOTOS_REQUIRED';
+  public readonly photoSummary: OsPhotoSummary;
+
+  constructor(osCode: string, photoSummary: OsPhotoSummary) {
+    super(
+      `Para concluir a OS ${osCode}, envie pelo menos ${REQUIRED_PHOTOS_PER_STAGE} fotos ANTES e ${REQUIRED_PHOTOS_PER_STAGE} fotos DEPOIS (atual: ${photoSummary.beforeCount}/${REQUIRED_PHOTOS_PER_STAGE} antes, ${photoSummary.afterCount}/${REQUIRED_PHOTOS_PER_STAGE} depois).`
+    );
+    this.name = 'PhotosRequiredError';
+    this.photoSummary = photoSummary;
+  }
+}
+
 export async function handleWasherOperationalAction(params: {
   osCode: string;
   status: WasherActionStatus;
+  requirePhotos?: boolean;
 }): Promise<{ record: AgendamentoRecord; washer: LavadorRecord; changed: boolean }> {
   const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
   if (!existing) {
@@ -169,6 +197,15 @@ export async function handleWasherOperationalAction(params: {
   const washer = await sheetsService.findLavadorByMotoId(existing.Unidade_Moto);
   if (existing.Status_OS === params.status) {
     return { record: existing, washer, changed: false };
+  }
+
+  const shouldCheckPhotos =
+    params.status === 'concluido' && params.requirePhotos !== false;
+  if (shouldCheckPhotos) {
+    const photoSummary = await sheetsService.getOsPhotoSummary(existing.ID_OS);
+    if (!photoSummary.readyToComplete) {
+      throw new PhotosRequiredError(existing.ID_OS, photoSummary);
+    }
   }
 
   const updated = await sheetsService.updateAgendamento(existing.ID_OS, {
@@ -187,4 +224,124 @@ export async function handleWasherOperationalAction(params: {
   }
 
   return { record: updated, washer, changed: true };
+}
+
+export interface CreateFieldExtraWithPixResult {
+  extraCharge: WasherExtraChargeRecord;
+  paymentUrl: string;
+  record: AgendamentoRecord;
+  sentWhatsApp: boolean;
+}
+
+export async function createWasherFieldExtraWithPix(
+  params: {
+    osCode: string;
+    idMoto: string;
+    extras: string[];
+    sendToCustomerWhatsApp?: boolean;
+  },
+  referenceDate: Date = new Date()
+): Promise<CreateFieldExtraWithPixResult> {
+  const record = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  if (!record) {
+    throw new Error(`OS ${params.osCode} não encontrada.`);
+  }
+  if (record.Unidade_Moto.toUpperCase() !== params.idMoto.trim().toUpperCase()) {
+    throw new Error(`A OS ${record.ID_OS} não pertence à unidade ${params.idMoto}.`);
+  }
+  if (INACTIVE_BOOKING_STATUSES.has(record.Status_OS.toLowerCase())) {
+    throw new Error(`Não é possível gerar cobrança extra para uma OS ${record.Status_OS}.`);
+  }
+
+  const resolvedExtras: ExtraService[] = [];
+  const seen = new Set<string>();
+  for (const raw of params.extras || []) {
+    const resolved = resolveExtraService(raw, true);
+    if (resolved && !seen.has(resolved.id)) {
+      seen.add(resolved.id);
+      resolvedExtras.push(resolved);
+    }
+  }
+  if (resolvedExtras.length === 0) {
+    throw new Error('Selecione pelo menos um serviço extra válido.');
+  }
+
+  const extraId = sheetsService.generateExtraChargeId(referenceDate);
+  const valorTotal =
+    Math.round(resolvedExtras.reduce((sum, e) => sum + e.price, 0) * 100) / 100;
+  const extrasLabel = resolvedExtras.map((e) => e.officialName).join(' + ');
+
+  const pix = await mercadoPagoService.createPixPayment({
+    osCode: extraId,
+    amount: valorTotal,
+    description: `Eco Jato Extra (${record.ID_OS}) - ${extrasLabel}`,
+    payerName: record.Cliente_Nome,
+  });
+
+  const extraCharge = await sheetsService.createWasherExtraCharge(
+    {
+      id: extraId,
+      osCode: record.ID_OS,
+      unidadeMoto: record.Unidade_Moto,
+      clienteNome: record.Cliente_Nome,
+      clienteWhats: record.Cliente_Whats,
+      dataServico: record.Data_Servico,
+      extras: resolvedExtras,
+      mpPaymentId: pix.mpPaymentId,
+      pixCopiaCola: pix.pixCopiaCola,
+      qrCodeBase64: pix.qrCodeBase64,
+    },
+    referenceDate
+  );
+
+  const paymentUrl = `${env.baseUrl}/pagar-extra/${encodeURIComponent(extraCharge.id)}`;
+  let sentWhatsApp = false;
+  if (params.sendToCustomerWhatsApp !== false) {
+    try {
+      await notificationService.sendCustomerExtraPaymentLinkWhatsApp({
+        record,
+        extraCharge,
+        paymentUrl,
+      });
+      sentWhatsApp = true;
+    } catch (err) {
+      console.error('[Orchestrator] Erro ao enviar link de extra no WhatsApp do cliente:', err);
+    }
+  }
+
+  return {
+    extraCharge,
+    paymentUrl,
+    record,
+    sentWhatsApp,
+  };
+}
+
+export async function confirmExtraPaymentAndDispatch(
+  params: { extraId?: string; mpPaymentId?: string },
+  referenceDate: Date = new Date()
+): Promise<{
+  alreadyConfirmed: boolean;
+  extraCharge: WasherExtraChargeRecord;
+  record: AgendamentoRecord;
+  washer: LavadorRecord;
+}> {
+  const result = await sheetsService.confirmWasherExtraChargePayment(params, referenceDate);
+  if (result.alreadyConfirmed) {
+    return result;
+  }
+
+  await Promise.allSettled([
+    notificationService.notifyWasherExtraPaidWhatsApp({
+      washer: result.washer,
+      record: result.record,
+      extraCharge: result.extraCharge,
+    }),
+    notificationService.notifyCustomerExtraPaidWhatsApp({
+      record: result.record,
+      extraCharge: result.extraCharge,
+    }),
+  ]);
+
+  return result;
 }

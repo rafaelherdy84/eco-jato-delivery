@@ -1,0 +1,574 @@
+import { Router, type Request, type Response } from 'express';
+import { z } from 'zod';
+import { env } from '../config/env.js';
+import {
+  ALL_WASHER_FIELD_EXTRAS,
+  INACTIVE_BOOKING_STATUSES,
+} from '../config/catalog.js';
+import { getBelemNow } from '../utils/dateNormalizer.js';
+import { getBillingCycleRange } from '../utils/billingCycle.js';
+import {
+  createWasherOtp,
+  createWasherSessionToken,
+  requireWasherAuth,
+  verifyWasherMagicToken,
+  verifyWasherOtp,
+  type WasherSessionPayload,
+} from '../utils/washerAuth.js';
+import { maskCustomerName } from '../utils/customerAuth.js';
+import {
+  REQUIRED_PHOTOS_PER_STAGE,
+  sheetsService,
+  type OsPhotoRecord,
+} from '../services/sheetsService.js';
+import { mercadoPagoService } from '../services/mercadopago.js';
+import { notificationService } from '../services/notificationService.js';
+import {
+  PhotosRequiredError,
+  confirmExtraPaymentAndDispatch,
+  createWasherFieldExtraWithPix,
+  handleWasherOperationalAction,
+} from '../services/bookingOrchestrator.js';
+
+const MAX_PHOTO_BYTES = 4 * 1024 * 1024; // 4 MB decoded
+
+const uploadPhotoSchema = z.object({
+  stage: z.enum(['before', 'after']),
+  imageDataUrl: z.string().min(40, 'Imagem inválida.'),
+});
+
+const createFieldExtraSchema = z.object({
+  extras: z.array(z.string().min(1)).min(1, 'Selecione pelo menos um serviço extra.'),
+  sendToCustomerWhatsApp: z.boolean().optional().default(true),
+});
+
+function getWasherSession(req: Request): WasherSessionPayload {
+  return (req as Request & { washerSession: WasherSessionPayload }).washerSession;
+}
+
+function formatPhotoForClient(photo: OsPhotoRecord) {
+  return {
+    ...photo,
+    relativeUrl: `/api/photos/${encodeURIComponent(photo.osCode)}/${encodeURIComponent(photo.filename)}`,
+  };
+}
+
+function decodeImageDataUrl(dataUrl: string): { buffer: Buffer; mimeType: string } {
+  const match = dataUrl
+    .trim()
+    .match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    throw new Error('Formato de imagem não suportado. Envie JPG, PNG ou WebP.');
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (buffer.length === 0) {
+    throw new Error('Arquivo de imagem vazio.');
+  }
+  if (buffer.length > MAX_PHOTO_BYTES) {
+    throw new Error('Imagem muito grande (máximo 4 MB). Tente novamente com resolução menor.');
+  }
+  return { buffer, mimeType };
+}
+
+export function createWasherRouter(): Router {
+  const router = Router();
+
+  // ===========================================================================
+  // Autenticação do Lavador (Código WhatsApp 4 dígitos + Link Mágico)
+  // ===========================================================================
+
+  router.post('/auth/request-code', async (req: Request, res: Response) => {
+    try {
+      const phone = String(req.body?.phone || '').trim();
+      if (phone.replace(/\D/g, '').length < 8) {
+        res.status(400).json({ error: 'Informe seu número de WhatsApp cadastrado com DDD.' });
+        return;
+      }
+
+      const washer = await sheetsService.findLavadorByPhone(phone);
+      if (!washer) {
+        res.status(404).json({
+          error:
+            'WhatsApp não localizado entre os lavadores ativos. Peça ao gestor para verificar seu cadastro.',
+        });
+        return;
+      }
+
+      const otp = createWasherOtp(washer.ID_Moto, washer.Telefone);
+      if (!otp.ok) {
+        res.status(429).json({
+          error: `Aguarde ${otp.retryAfterSeconds}s antes de pedir um novo código.`,
+          retryAfterSeconds: otp.retryAfterSeconds,
+        });
+        return;
+      }
+
+      await notificationService.sendWasherOtpWhatsApp({
+        washer,
+        code: otp.code,
+        expiresInMinutes: otp.expiresInMinutes,
+      });
+
+      res.json({
+        ok: true,
+        idMoto: washer.ID_Moto,
+        maskedName: maskCustomerName(`${washer.Nome} ${washer.Sobrenome}`.trim()),
+        expiresInMinutes: otp.expiresInMinutes,
+        ...(env.demoMode ? { demoCode: otp.code } : {}),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Não foi possível enviar o código no WhatsApp agora.',
+      });
+    }
+  });
+
+  router.post('/auth/verify-code', async (req: Request, res: Response) => {
+    try {
+      const phone = String(req.body?.phone || '').trim();
+      const code = String(req.body?.code || '').trim();
+      if (!phone || !code) {
+        res.status(400).json({ error: 'Informe o WhatsApp e o código de 4 dígitos.' });
+        return;
+      }
+
+      const check = verifyWasherOtp(phone, code);
+      if (!check.ok) {
+        res.status(401).json({ error: check.reason });
+        return;
+      }
+
+      const washer = await sheetsService.findLavadorByMotoId(check.idMoto);
+      if (!washer || washer.Status !== 'ativo') {
+        res.status(403).json({ error: 'Cadastro de lavador inativo.' });
+        return;
+      }
+
+      const session = createWasherSessionToken(washer);
+      res.json({
+        ok: true,
+        token: session.token,
+        expiresAt: session.expiresAt,
+        washer,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao validar o código.',
+      });
+    }
+  });
+
+  router.get('/auth/magic', async (req: Request, res: Response) => {
+    try {
+      const token = String(req.query.w || '').trim();
+      const verified = verifyWasherMagicToken(token);
+      if (!verified) {
+        res.status(401).json({ error: 'Link de acesso do lavador inválido ou expirado.' });
+        return;
+      }
+
+      const washers = await sheetsService.listLavadores();
+      const washer = washers.find(
+        (w) => w.ID_Moto.toUpperCase() === verified.idMoto.toUpperCase()
+      );
+      if (!washer || washer.Status !== 'ativo') {
+        res.status(403).json({ error: 'Lavador não encontrado ou inativo.' });
+        return;
+      }
+
+      const session = createWasherSessionToken(washer);
+      res.json({
+        ok: true,
+        token: session.token,
+        expiresAt: session.expiresAt,
+        washer,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao abrir acesso direto.',
+      });
+    }
+  });
+
+  // Todas as rotas abaixo exigem sessão válida do lavador (7 dias)
+  router.use(requireWasherAuth);
+
+  // ===========================================================================
+  // Perfil, Catálogo de Extras em Campo & Agenda do Lavador
+  // ===========================================================================
+
+  router.get('/me', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const washer = await sheetsService.findLavadorByMotoId(session.idMoto);
+      const nowBelem = getBelemNow();
+      const currentCycle = getBillingCycleRange(undefined);
+      res.json({
+        ok: true,
+        demoMode: env.demoMode,
+        todayIso: nowBelem.isoDate,
+        belemTime: nowBelem.isoDateTime,
+        washer,
+        requiredPhotosPerStage: REQUIRED_PHOTOS_PER_STAGE,
+        fieldExtrasCatalog: ALL_WASHER_FIELD_EXTRAS,
+        currentCycle,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar perfil do lavador.',
+      });
+    }
+  });
+
+  router.get('/schedule', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const todayIso = getBelemNow().isoDate;
+      const [allBookings, allPhotos, allExtras] = await Promise.all([
+        sheetsService.listAgendamentos(),
+        sheetsService.listOsPhotos(),
+        sheetsService.listWasherExtraCharges({ unidadeMoto: session.idMoto }),
+      ]);
+
+      const myBookings = allBookings.filter(
+        (b) =>
+          b.Unidade_Moto.toUpperCase() === session.idMoto.toUpperCase() &&
+          !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
+          !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
+      );
+
+      const enrich = (b: (typeof myBookings)[number]) => {
+        const photos = allPhotos
+          .filter((p) => p.osCode.toUpperCase() === b.ID_OS.toUpperCase())
+          .map(formatPhotoForClient);
+        const beforePhotos = photos.filter((p) => p.stage === 'before');
+        const afterPhotos = photos.filter((p) => p.stage === 'after');
+        const fieldExtras = allExtras
+          .filter((e) => e.osCode.toUpperCase() === b.ID_OS.toUpperCase())
+          .map((e) => ({
+            ...e,
+            paymentUrl: `${env.baseUrl}/pagar-extra/${encodeURIComponent(e.id)}`,
+          }));
+
+        return {
+          ...b,
+          photos,
+          beforePhotosCount: beforePhotos.length,
+          afterPhotosCount: afterPhotos.length,
+          requiredPerStage: REQUIRED_PHOTOS_PER_STAGE,
+          readyToComplete:
+            beforePhotos.length >= REQUIRED_PHOTOS_PER_STAGE &&
+            afterPhotos.length >= REQUIRED_PHOTOS_PER_STAGE,
+          fieldExtras,
+        };
+      };
+
+      const today = myBookings
+        .filter((b) => b.Data_Servico === todayIso)
+        .sort((a, b) => a.Horario.localeCompare(b.Horario))
+        .map(enrich);
+
+      const upcoming = myBookings
+        .filter((b) => b.Data_Servico > todayIso)
+        .sort((a, b) =>
+          a.Data_Servico === b.Data_Servico
+            ? a.Horario.localeCompare(b.Horario)
+            : a.Data_Servico.localeCompare(b.Data_Servico)
+        )
+        .map(enrich);
+
+      const recentPast = myBookings
+        .filter((b) => b.Data_Servico < todayIso)
+        .sort((a, b) =>
+          a.Data_Servico === b.Data_Servico
+            ? b.Horario.localeCompare(a.Horario)
+            : b.Data_Servico.localeCompare(a.Data_Servico)
+        )
+        .slice(0, 10)
+        .map(enrich);
+
+      res.json({
+        todayIso,
+        today,
+        upcoming,
+        recentPast,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar agenda do lavador.',
+      });
+    }
+  });
+
+  // ===========================================================================
+  // Relatório do Ciclo Mensal (Último Dia Útil)
+  // ===========================================================================
+
+  router.get('/cycle', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const cycleParam = typeof req.query.cycle === 'string' ? req.query.cycle : undefined;
+      const report = await sheetsService.getWasherCycleReport(session.idMoto, cycleParam);
+      res.json({ ok: true, report });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar extrato do ciclo.',
+      });
+    }
+  });
+
+  // ===========================================================================
+  // Operação da OS (A Caminho / Fotos 4+4 / Concluir)
+  // ===========================================================================
+
+  router.post('/os/:osCode/status', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const status = String(req.body?.status || '').trim().toLowerCase();
+
+      if (status !== 'em_deslocamento' && status !== 'concluido') {
+        res.status(400).json({ error: 'Status permitido: em_deslocamento ou concluido.' });
+        return;
+      }
+
+      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      if (!existing) {
+        res.status(404).json({ error: `OS ${osCode} não encontrada.` });
+        return;
+      }
+      if (existing.Unidade_Moto.toUpperCase() !== session.idMoto.toUpperCase()) {
+        res.status(403).json({ error: 'Esta OS pertence a outra unidade móvel.' });
+        return;
+      }
+
+      const result = await handleWasherOperationalAction({
+        osCode: existing.ID_OS,
+        status,
+        requirePhotos: true,
+      });
+
+      res.json({
+        ok: true,
+        changed: result.changed,
+        booking: result.record,
+      });
+    } catch (error) {
+      if (error instanceof PhotosRequiredError) {
+        res.status(400).json({
+          error: error.message,
+          code: error.code,
+          photoSummary: {
+            ...error.photoSummary,
+            photos: error.photoSummary.photos.map(formatPhotoForClient),
+          },
+        });
+        return;
+      }
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao atualizar status da OS.',
+      });
+    }
+  });
+
+  router.post('/os/:osCode/photos', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+
+      const parsed = uploadPhotoSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados da foto inválidos.' });
+        return;
+      }
+
+      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      if (!existing) {
+        res.status(404).json({ error: `OS ${osCode} não encontrada.` });
+        return;
+      }
+      if (existing.Unidade_Moto.toUpperCase() !== session.idMoto.toUpperCase()) {
+        res.status(403).json({ error: 'Esta OS pertence a outra unidade móvel.' });
+        return;
+      }
+
+      const { buffer, mimeType } = decodeImageDataUrl(parsed.data.imageDataUrl);
+      const saved = await sheetsService.saveOsPhoto({
+        osCode: existing.ID_OS,
+        stage: parsed.data.stage,
+        buffer,
+        mimeType,
+        uploadedByMoto: session.idMoto,
+      });
+
+      res.status(201).json({
+        ok: true,
+        photo: formatPhotoForClient(saved.photo),
+        summary: {
+          ...saved.summary,
+          photos: saved.summary.photos.map(formatPhotoForClient),
+        },
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Não foi possível salvar a foto.',
+      });
+    }
+  });
+
+  router.delete('/os/:osCode/photos/:photoId', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const photoId = String(req.params.photoId || '').trim();
+
+      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      if (!existing) {
+        res.status(404).json({ error: `OS ${osCode} não encontrada.` });
+        return;
+      }
+      if (existing.Unidade_Moto.toUpperCase() !== session.idMoto.toUpperCase()) {
+        res.status(403).json({ error: 'Esta OS pertence a outra unidade móvel.' });
+        return;
+      }
+      if (existing.Status_OS.toLowerCase() === 'concluido') {
+        res.status(400).json({ error: 'Não é possível remover fotos de uma OS já concluída.' });
+        return;
+      }
+
+      const result = await sheetsService.deleteOsPhoto(existing.ID_OS, photoId);
+      res.json({
+        ok: true,
+        deleted: result.deleted,
+        summary: {
+          ...result.summary,
+          photos: result.summary.photos.map(formatPhotoForClient),
+        },
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao remover foto.',
+      });
+    }
+  });
+
+  // ===========================================================================
+  // Venda de Extras em Campo + Geração de Link Pix (Comissão Imediata)
+  // ===========================================================================
+
+  router.post('/os/:osCode/extras', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const parsed = createFieldExtraSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Selecione ao menos um extra.' });
+        return;
+      }
+
+      const result = await createWasherFieldExtraWithPix({
+        osCode,
+        idMoto: session.idMoto,
+        extras: parsed.data.extras,
+        sendToCustomerWhatsApp: parsed.data.sendToCustomerWhatsApp,
+      });
+
+      res.status(201).json({
+        ok: true,
+        extraCharge: result.extraCharge,
+        paymentUrl: result.paymentUrl,
+        sentWhatsApp: result.sentWhatsApp,
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Não foi possível gerar o Pix do extra.',
+      });
+    }
+  });
+
+  router.post('/extras/:extraId/send-whatsapp', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const extraId = String(req.params.extraId || '').trim().toUpperCase();
+      const extraCharge = await sheetsService.getWasherExtraChargeById(extraId);
+      if (!extraCharge) {
+        res.status(404).json({ error: 'Cobrança extra não encontrada.' });
+        return;
+      }
+      if (extraCharge.unidadeMoto.toUpperCase() !== session.idMoto.toUpperCase()) {
+        res.status(403).json({ error: 'Esta cobrança pertence a outra unidade.' });
+        return;
+      }
+      const record = await sheetsService.findAgendamentoByOsOrPhone(extraCharge.osCode);
+      if (!record) {
+        res.status(404).json({ error: 'OS vinculada não encontrada.' });
+        return;
+      }
+
+      const paymentUrl = `${env.baseUrl}/pagar-extra/${encodeURIComponent(extraCharge.id)}`;
+      await notificationService.sendCustomerExtraPaymentLinkWhatsApp({
+        record,
+        extraCharge,
+        paymentUrl,
+      });
+
+      res.json({ ok: true, paymentUrl });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao enviar cobrança no WhatsApp.',
+      });
+    }
+  });
+
+  router.get('/extras/:extraId', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const extraId = String(req.params.extraId || '').trim().toUpperCase();
+      let extraCharge = await sheetsService.getWasherExtraChargeById(extraId);
+      if (!extraCharge) {
+        res.status(404).json({ error: 'Cobrança extra não encontrada.' });
+        return;
+      }
+      if (extraCharge.unidadeMoto.toUpperCase() !== session.idMoto.toUpperCase()) {
+        res.status(403).json({ error: 'Esta cobrança pertence a outra unidade.' });
+        return;
+      }
+
+      // Live Mercado Pago status fallback when webhook is delayed
+      if (
+        extraCharge.statusPagamento === 'aguardando_pagamento' &&
+        extraCharge.mpPaymentId &&
+        !mercadoPagoService.isDemo()
+      ) {
+        try {
+          const mp = await mercadoPagoService.getPaymentById(extraCharge.mpPaymentId);
+          if (mp && mp.status === 'approved') {
+            const confirmed = await confirmExtraPaymentAndDispatch({
+              extraId: extraCharge.id,
+              mpPaymentId: mp.id,
+            });
+            extraCharge = confirmed.extraCharge;
+          }
+        } catch {
+          // Ignore polling check errors
+        }
+      }
+
+      res.json({
+        ok: true,
+        extraCharge,
+        paymentUrl: `${env.baseUrl}/pagar-extra/${encodeURIComponent(extraCharge.id)}`,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao consultar cobrança extra.',
+      });
+    }
+  });
+
+  return router;
+}

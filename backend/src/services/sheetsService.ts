@@ -21,7 +21,6 @@ import {
 import {
   addDaysToIsoDate,
   getBelemNow,
-  getMonthKey,
   getPhoneMatchKeyBR,
   isSlotAllowedByLeadTime,
   normalizeDateToISO,
@@ -30,6 +29,12 @@ import {
   phonesMatchBR,
 } from '../utils/dateNormalizer.js';
 import { buildCustomerMagicLink } from '../utils/customerAuth.js';
+import {
+  getBillingCycleKeyForDate,
+  getBillingCycleRange,
+  type BillingCycleRange,
+} from '../utils/billingCycle.js';
+import { buildWasherPortalMagicLink } from '../utils/washerAuth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,6 +97,73 @@ export interface UpsertLavadorInput {
   Email?: string;
 }
 
+export type OsPhotoStage = 'before' | 'after';
+
+export const REQUIRED_PHOTOS_PER_STAGE = 4;
+
+export interface OsPhotoRecord {
+  id: string;
+  osCode: string;
+  stage: OsPhotoStage;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+  uploadedByMoto: string;
+}
+
+export interface OsPhotoSummary {
+  osCode: string;
+  beforeCount: number;
+  afterCount: number;
+  requiredPerStage: number;
+  readyToComplete: boolean;
+  photos: OsPhotoRecord[];
+}
+
+export interface WasherExtraChargeRecord {
+  id: string; // EXT-YYMMDD-XXXX
+  osCode: string;
+  unidadeMoto: string;
+  clienteNome: string;
+  clienteWhats: string;
+  dataServico: string; // AAAA-MM-DD
+  cycleKey: string; // AAAA-MM (fecha no último dia útil)
+  extras: string[];
+  valorTotal: number;
+  comissaoLavador: number;
+  statusPagamento: 'aguardando_pagamento' | 'pago' | 'cancelado';
+  mpPaymentId: string;
+  pixCopiaCola: string;
+  qrCodeBase64: string;
+  createdAt: string;
+  paidAt?: string;
+}
+
+export interface WasherCycleBookingItem extends AgendamentoRecord {
+  beforePhotosCount: number;
+  afterPhotosCount: number;
+  readyToComplete: boolean;
+  fieldExtras: WasherExtraChargeRecord[];
+}
+
+export interface WasherCycleReport {
+  washer: LavadorRecord;
+  cycle: BillingCycleRange;
+  confirmedWashesCount: number;
+  completedWashesCount: number;
+  goalLimit: number;
+  progressPercent: number;
+  isWithinFixedSalaryGoal: boolean;
+  washBaseCommissionTotal: number;
+  fieldExtrasCommissionTotal: number;
+  fieldExtrasRevenueTotal: number;
+  fieldExtrasPaidCount: number;
+  totalCommissionToReceive: number;
+  bookings: WasherCycleBookingItem[];
+  extraCharges: WasherExtraChargeRecord[];
+}
+
 export interface DashboardWasherProgress {
   ID_Moto: string;
   NomeCompleto: string;
@@ -106,9 +178,13 @@ export interface DashboardWasherProgress {
   goalLimit: number;
   progressPercent: number;
   isWithinFixedSalaryGoal: boolean;
+  washBaseCommission: number;
+  fieldExtrasCommission: number;
+  fieldExtrasRevenue: number;
   totalCommission: number;
   totalRevenue: number;
   statusLabel: string;
+  portalMagicLink: string;
 }
 
 export interface CustomerVehicle {
@@ -144,6 +220,7 @@ export interface DashboardCustomerCRM {
 
 export interface DashboardAnalytics {
   monthKey: string;
+  cycleRange: BillingCycleRange;
   todayIso: string;
   kpis: {
     faturamentoConfirmadoMes: number;
@@ -157,6 +234,8 @@ export interface DashboardAnalytics {
     pendentesMes: number;
     canceladosMes: number;
     taxaConversao: number;
+    totalComissoesLavagensMes: number;
+    totalFieldExtrasCommissionMes: number;
     totalComissoesMes: number;
     agendamentosHoje: number;
     pendentesExpiradosCount: number;
@@ -276,6 +355,9 @@ interface LocalDemoDB {
   bloqueios: BloqueioRecord[];
   cupons: CupomRecord[];
   lavadores: LavadorRecord[];
+  osPhotos?: OsPhotoRecord[];
+  washerExtraCharges?: WasherExtraChargeRecord[];
+  lastDailyBriefingDate?: string;
 }
 
 const SHEET_TABS = {
@@ -307,6 +389,9 @@ const DEFAULT_DEMO_DB: LocalDemoDB = {
       Email: 'carlos.lavador@ecojatodelivery.com.br',
     },
   ],
+  osPhotos: [],
+  washerExtraCharges: [],
+  lastDailyBriefingDate: '',
 };
 
 function parseMoney(value: unknown): number {
@@ -396,6 +481,9 @@ export class SheetsService {
           bloqueios: [...(options.initialDemoData.bloqueios ?? [])],
           cupons: [...(options.initialDemoData.cupons ?? DEFAULT_DEMO_DB.cupons)],
           lavadores: [...(options.initialDemoData.lavadores ?? DEFAULT_DEMO_DB.lavadores)],
+          osPhotos: [...(options.initialDemoData.osPhotos ?? [])],
+          washerExtraCharges: [...(options.initialDemoData.washerExtraCharges ?? [])],
+          lastDailyBriefingDate: options.initialDemoData.lastDailyBriefingDate ?? '',
         };
       }
     }
@@ -411,6 +499,10 @@ export class SheetsService {
 
   public getDemoDbPath(): string {
     return this.demoDbPath;
+  }
+
+  public getPhotosRootDir(): string {
+    return path.join(path.dirname(this.demoDbPath), 'photos');
   }
 
   /**
@@ -462,6 +554,9 @@ export class SheetsService {
           bloqueios: parsed.bloqueios || [],
           cupons: parsed.cupons || DEFAULT_DEMO_DB.cupons,
           lavadores: parsed.lavadores || DEFAULT_DEMO_DB.lavadores,
+          osPhotos: parsed.osPhotos || [],
+          washerExtraCharges: parsed.washerExtraCharges || [],
+          lastDailyBriefingDate: parsed.lastDailyBriefingDate || '',
         };
       }
     } catch (error) {
@@ -888,13 +983,13 @@ export class SheetsService {
     extraServices: ExtraService[];
     excludeOsId?: string;
   }): Promise<CommissionCalculation> {
-    const monthKey = getMonthKey(params.dataServicoIso);
+    const monthKey = getBillingCycleKeyForDate(params.dataServicoIso);
     const agendamentos = await this.listAgendamentos();
 
     const confirmedCountBefore = agendamentos.filter((item) => {
       if (params.excludeOsId && item.ID_OS === params.excludeOsId) return false;
       if (!item.Data_Servico) return false;
-      if (item.Data_Servico.slice(0, 7) !== monthKey) return false;
+      if (getBillingCycleKeyForDate(item.Data_Servico) !== monthKey) return false;
       if (item.Unidade_Moto !== params.unidadeMoto) return false;
       return this.isConfirmedForMonthlyGoal(item);
     }).length;
@@ -1357,6 +1452,441 @@ export class SheetsService {
   public async findLavadorByMotoId(motoId: string): Promise<LavadorRecord> {
     const washers = await this.listLavadores();
     return washers.find((w) => w.ID_Moto === motoId) || washers[0];
+  }
+
+  public async findLavadorByPhone(phoneRaw: string): Promise<LavadorRecord | null> {
+    const cleaned = normalizePhoneBR(phoneRaw);
+    if (!cleaned) return null;
+    const washers = await this.listLavadores();
+    const activeMatch = washers.find(
+      (w) => w.Status === 'ativo' && w.Telefone && phonesMatchBR(w.Telefone, cleaned)
+    );
+    return activeMatch || null;
+  }
+
+  // ===========================================================================
+  // Fotos Antes/Depois (4 antes + 4 depois obrigatórias para concluir OS)
+  // ===========================================================================
+
+  private sanitizePathSegment(value: string): string {
+    return String(value || '')
+      .trim()
+      .replace(/[^A-Za-z0-9._-]/g, '');
+  }
+
+  public async listOsPhotos(osCode?: string): Promise<OsPhotoRecord[]> {
+    const db = this.loadDemoDb();
+    const all = db.osPhotos || [];
+    if (!osCode) return [...all];
+    const upper = osCode.trim().toUpperCase();
+    return all.filter((p) => p.osCode.toUpperCase() === upper);
+  }
+
+  public async getOsPhotoSummary(osCode: string): Promise<OsPhotoSummary> {
+    const photos = await this.listOsPhotos(osCode);
+    const beforeCount = photos.filter((p) => p.stage === 'before').length;
+    const afterCount = photos.filter((p) => p.stage === 'after').length;
+    return {
+      osCode: osCode.trim().toUpperCase(),
+      beforeCount,
+      afterCount,
+      requiredPerStage: REQUIRED_PHOTOS_PER_STAGE,
+      readyToComplete:
+        beforeCount >= REQUIRED_PHOTOS_PER_STAGE && afterCount >= REQUIRED_PHOTOS_PER_STAGE,
+      photos,
+    };
+  }
+
+  public async saveOsPhoto(params: {
+    osCode: string;
+    stage: OsPhotoStage;
+    buffer: Buffer;
+    mimeType: string;
+    uploadedByMoto: string;
+  }): Promise<{ photo: OsPhotoRecord; summary: OsPhotoSummary }> {
+    const safeOs = this.sanitizePathSegment(params.osCode.toUpperCase());
+    if (!safeOs) {
+      throw new Error('Código da OS inválido para salvar foto.');
+    }
+
+    const stage: OsPhotoStage = params.stage === 'after' ? 'after' : 'before';
+    const ext =
+      params.mimeType.includes('png')
+        ? 'png'
+        : params.mimeType.includes('webp')
+          ? 'webp'
+          : 'jpg';
+    const photoId = `PH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const filename = `${stage}-${Date.now()}-${photoId}.${ext}`;
+
+    return this.withLock(`photos:${safeOs}`, async () => {
+      const osDir = path.join(this.getPhotosRootDir(), safeOs);
+      if (!fs.existsSync(osDir)) {
+        fs.mkdirSync(osDir, { recursive: true });
+      }
+      const filePath = path.join(osDir, filename);
+      fs.writeFileSync(filePath, params.buffer);
+
+      const record: OsPhotoRecord = {
+        id: photoId,
+        osCode: safeOs,
+        stage,
+        filename,
+        mimeType: params.mimeType,
+        sizeBytes: params.buffer.length,
+        uploadedAt: getBelemNow().isoDateTime,
+        uploadedByMoto: params.uploadedByMoto,
+      };
+
+      const db = this.loadDemoDb();
+      db.osPhotos = [...(db.osPhotos || []), record];
+      this.saveDemoDb(db);
+
+      const summary = await this.getOsPhotoSummary(safeOs);
+      return { photo: record, summary };
+    });
+  }
+
+  public async deleteOsPhoto(
+    osCode: string,
+    photoId: string
+  ): Promise<{ deleted: boolean; summary: OsPhotoSummary }> {
+    const safeOs = this.sanitizePathSegment(osCode.toUpperCase());
+    return this.withLock(`photos:${safeOs}`, async () => {
+      const db = this.loadDemoDb();
+      const all = db.osPhotos || [];
+      const target = all.find(
+        (p) => p.osCode.toUpperCase() === safeOs && p.id === photoId
+      );
+      if (!target) {
+        return { deleted: false, summary: await this.getOsPhotoSummary(safeOs) };
+      }
+
+      const filePath = this.getPhotoFilePath(safeOs, target.filename);
+      if (filePath && fs.existsSync(filePath)) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // Ignore disk delete errors
+        }
+      }
+
+      db.osPhotos = all.filter((p) => p.id !== photoId);
+      this.saveDemoDb(db);
+
+      return { deleted: true, summary: await this.getOsPhotoSummary(safeOs) };
+    });
+  }
+
+  public getPhotoFilePath(osCode: string, filename: string): string | null {
+    const safeOs = this.sanitizePathSegment(osCode.toUpperCase());
+    const safeFile = path.basename(String(filename || '').trim());
+    if (!safeOs || !safeFile || safeFile !== this.sanitizePathSegment(safeFile)) {
+      return null;
+    }
+    const root = path.resolve(this.getPhotosRootDir());
+    const candidate = path.resolve(root, safeOs, safeFile);
+    if (!candidate.startsWith(root + path.sep)) {
+      return null;
+    }
+    return fs.existsSync(candidate) ? candidate : null;
+  }
+
+  // ===========================================================================
+  // Serviços Extras Vendidos em Campo (Comissão Imediata + Link Pix)
+  // ===========================================================================
+
+  public generateExtraChargeId(referenceDate: Date = new Date()): string {
+    const now = getBelemNow(referenceDate);
+    const dateCompact = now.isoDate.replace(/-/g, '').slice(2); // YYMMDD
+    const randomPart = crypto.randomBytes(2).toString('hex').toUpperCase();
+    return `EXT-${dateCompact}-${randomPart}`;
+  }
+
+  public async createWasherExtraCharge(
+    input: {
+      id?: string;
+      osCode: string;
+      unidadeMoto: string;
+      clienteNome: string;
+      clienteWhats: string;
+      dataServico: string;
+      extras: ExtraService[];
+      mpPaymentId: string;
+      pixCopiaCola: string;
+      qrCodeBase64: string;
+    },
+    referenceDate: Date = new Date()
+  ): Promise<WasherExtraChargeRecord> {
+    if (!input.extras || input.extras.length === 0) {
+      throw new Error('Selecione pelo menos um serviço extra.');
+    }
+
+    const id = (input.id || this.generateExtraChargeId(referenceDate)).trim().toUpperCase();
+    const valorTotal =
+      Math.round(input.extras.reduce((sum, e) => sum + e.price, 0) * 100) / 100;
+    const comissaoLavador =
+      Math.round(input.extras.reduce((sum, e) => sum + e.commission, 0) * 100) / 100;
+    const nowBelem = getBelemNow(referenceDate);
+    const dataServico = input.dataServico || nowBelem.isoDate;
+
+    const record: WasherExtraChargeRecord = {
+      id,
+      osCode: input.osCode.trim().toUpperCase(),
+      unidadeMoto: input.unidadeMoto.trim().toUpperCase(),
+      clienteNome: input.clienteNome.trim(),
+      clienteWhats: normalizePhoneBR(input.clienteWhats),
+      dataServico,
+      cycleKey: getBillingCycleKeyForDate(dataServico),
+      extras: input.extras.map((e) => e.officialName),
+      valorTotal,
+      comissaoLavador,
+      statusPagamento: 'aguardando_pagamento',
+      mpPaymentId: String(input.mpPaymentId || '').trim(),
+      pixCopiaCola: input.pixCopiaCola,
+      qrCodeBase64: input.qrCodeBase64,
+      createdAt: nowBelem.isoDateTime,
+    };
+
+    return this.withLock(`extra:${id}`, async () => {
+      const db = this.loadDemoDb();
+      db.washerExtraCharges = [...(db.washerExtraCharges || []), record];
+      this.saveDemoDb(db);
+      return record;
+    });
+  }
+
+  public async listWasherExtraCharges(filter?: {
+    osCode?: string;
+    unidadeMoto?: string;
+    cycleKey?: string;
+    statusPagamento?: string;
+  }): Promise<WasherExtraChargeRecord[]> {
+    const db = this.loadDemoDb();
+    let list = [...(db.washerExtraCharges || [])];
+    if (filter?.osCode) {
+      const target = filter.osCode.trim().toUpperCase();
+      list = list.filter((e) => e.osCode.toUpperCase() === target);
+    }
+    if (filter?.unidadeMoto) {
+      const moto = filter.unidadeMoto.trim().toUpperCase();
+      list = list.filter((e) => e.unidadeMoto.toUpperCase() === moto);
+    }
+    if (filter?.cycleKey) {
+      list = list.filter((e) => e.cycleKey === filter.cycleKey);
+    }
+    if (filter?.statusPagamento) {
+      const st = filter.statusPagamento.trim().toLowerCase();
+      list = list.filter((e) => e.statusPagamento.toLowerCase() === st);
+    }
+    return list;
+  }
+
+  public async getWasherExtraChargeById(extraId: string): Promise<WasherExtraChargeRecord | null> {
+    const clean = String(extraId || '').trim().toUpperCase();
+    if (!clean) return null;
+    const all = await this.listWasherExtraCharges();
+    return all.find((e) => e.id.toUpperCase() === clean) || null;
+  }
+
+  public async findWasherExtraChargeByPaymentId(
+    mpPaymentId: string
+  ): Promise<WasherExtraChargeRecord | null> {
+    const clean = String(mpPaymentId || '').trim();
+    if (!clean) return null;
+    const all = await this.listWasherExtraCharges();
+    return all.find((e) => e.mpPaymentId === clean) || null;
+  }
+
+  public async confirmWasherExtraChargePayment(
+    params: { extraId?: string; mpPaymentId?: string },
+    referenceDate: Date = new Date()
+  ): Promise<{
+    alreadyConfirmed: boolean;
+    extraCharge: WasherExtraChargeRecord;
+    record: AgendamentoRecord;
+    washer: LavadorRecord;
+  }> {
+    const all = await this.listWasherExtraCharges();
+    const target = all.find(
+      (e) =>
+        (params.extraId && e.id.toUpperCase() === params.extraId.trim().toUpperCase()) ||
+        (params.mpPaymentId && e.mpPaymentId === String(params.mpPaymentId))
+    );
+    if (!target) {
+      throw new Error(
+        `Cobrança extra não localizada (ID=${params.extraId || '-'}, MP=${params.mpPaymentId || '-'}).`
+      );
+    }
+
+    return this.withLock(`extra:${target.id}`, async () => {
+      const db = this.loadDemoDb();
+      const charges = db.washerExtraCharges || [];
+      const idx = charges.findIndex((e) => e.id === target.id);
+      if (idx === -1) {
+        throw new Error(`Cobrança extra ${target.id} não encontrada.`);
+      }
+      const current = charges[idx];
+      const osRecord = await this.findAgendamentoByOsOrPhone(current.osCode);
+      if (!osRecord) {
+        throw new Error(`OS ${current.osCode} vinculada ao extra ${current.id} não encontrada.`);
+      }
+      const washer = await this.findLavadorByMotoId(current.unidadeMoto);
+
+      if (current.statusPagamento === 'pago') {
+        return {
+          alreadyConfirmed: true,
+          extraCharge: current,
+          record: osRecord,
+          washer,
+        };
+      }
+
+      const paidCharge: WasherExtraChargeRecord = {
+        ...current,
+        statusPagamento: 'pago',
+        mpPaymentId: params.mpPaymentId ? String(params.mpPaymentId) : current.mpPaymentId,
+        paidAt: getBelemNow(referenceDate).isoDateTime,
+      };
+      charges[idx] = paidCharge;
+      db.washerExtraCharges = charges;
+      this.saveDemoDb(db);
+
+      // Update OS Extras_Adicionais & Valor_Total (without touching Comissao_Lavador to avoid double-counting field commissions)
+      const existingExtras = osRecord.Extras_Adicionais
+        ? osRecord.Extras_Adicionais.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      const mergedExtras = [...existingExtras];
+      for (const extraName of paidCharge.extras) {
+        if (!mergedExtras.some((e) => e.toLowerCase() === extraName.toLowerCase())) {
+          mergedExtras.push(extraName);
+        }
+      }
+
+      const updatedOs = await this.updateAgendamento(osRecord.ID_OS, {
+        Extras_Adicionais: mergedExtras.join(', '),
+        Valor_Total: Math.round(((osRecord.Valor_Total || 0) + paidCharge.valorTotal) * 100) / 100,
+      });
+
+      return {
+        alreadyConfirmed: false,
+        extraCharge: paidCharge,
+        record: updatedOs,
+        washer,
+      };
+    });
+  }
+
+  // ===========================================================================
+  // Controle Idempotente do Resumo Diário (07:50 Belém)
+  // ===========================================================================
+
+  public async getLastDailyBriefingDate(): Promise<string> {
+    return this.loadDemoDb().lastDailyBriefingDate || '';
+  }
+
+  public async setLastDailyBriefingDate(isoDate: string): Promise<void> {
+    await this.withLock('scheduler:daily-briefing', async () => {
+      const db = this.loadDemoDb();
+      db.lastDailyBriefingDate = isoDate;
+      this.saveDemoDb(db);
+    });
+  }
+
+  // ===========================================================================
+  // Relatório do Ciclo Mensal do Lavador (Fecha no Último Dia Útil)
+  // ===========================================================================
+
+  public async getWasherCycleReport(
+    idMoto: string,
+    cycleKeyInput?: string,
+    referenceDate: Date = new Date()
+  ): Promise<WasherCycleReport> {
+    const cycle = getBillingCycleRange(cycleKeyInput, referenceDate);
+    const [washer, allBookings, allPhotos, allExtraCharges] = await Promise.all([
+      this.findLavadorByMotoId(idMoto),
+      this.listAgendamentos(),
+      this.listOsPhotos(),
+      this.listWasherExtraCharges({ unidadeMoto: idMoto }),
+    ]);
+
+    const cycleBookings = allBookings
+      .filter(
+        (a) =>
+          a.Unidade_Moto === washer.ID_Moto &&
+          a.Data_Servico &&
+          getBillingCycleKeyForDate(a.Data_Servico) === cycle.cycleKey &&
+          !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
+          !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
+      )
+      .sort((a, b) =>
+        a.Data_Servico === b.Data_Servico
+          ? a.Horario.localeCompare(b.Horario)
+          : b.Data_Servico.localeCompare(a.Data_Servico)
+      );
+
+    const confirmedBookings = cycleBookings.filter((a) => this.isConfirmedForMonthlyGoal(a));
+    const completedWashesCount = confirmedBookings.filter(
+      (a) => a.Status_OS.toLowerCase() === 'concluido'
+    ).length;
+
+    const washBaseCommissionTotal =
+      Math.round(
+        confirmedBookings.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
+      ) / 100;
+
+    const cycleExtraCharges = allExtraCharges
+      .filter((e) => e.cycleKey === cycle.cycleKey)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const paidExtras = cycleExtraCharges.filter((e) => e.statusPagamento === 'pago');
+    const fieldExtrasCommissionTotal =
+      Math.round(paidExtras.reduce((sum, e) => sum + (e.comissaoLavador || 0), 0) * 100) / 100;
+    const fieldExtrasRevenueTotal =
+      Math.round(paidExtras.reduce((sum, e) => sum + (e.valorTotal || 0), 0) * 100) / 100;
+
+    const totalCommissionToReceive =
+      Math.round((washBaseCommissionTotal + fieldExtrasCommissionTotal) * 100) / 100;
+
+    const enrichedBookings: WasherCycleBookingItem[] = cycleBookings.map((b) => {
+      const photos = allPhotos.filter((p) => p.osCode.toUpperCase() === b.ID_OS.toUpperCase());
+      const beforePhotosCount = photos.filter((p) => p.stage === 'before').length;
+      const afterPhotosCount = photos.filter((p) => p.stage === 'after').length;
+      const fieldExtras = cycleExtraCharges.filter(
+        (e) => e.osCode.toUpperCase() === b.ID_OS.toUpperCase()
+      );
+      return {
+        ...b,
+        beforePhotosCount,
+        afterPhotosCount,
+        readyToComplete:
+          beforePhotosCount >= REQUIRED_PHOTOS_PER_STAGE &&
+          afterPhotosCount >= REQUIRED_PHOTOS_PER_STAGE,
+        fieldExtras,
+      };
+    });
+
+    return {
+      washer,
+      cycle,
+      confirmedWashesCount: confirmedBookings.length,
+      completedWashesCount,
+      goalLimit: MONTHLY_FIXED_SALARY_GOAL,
+      progressPercent: Math.min(
+        100,
+        Math.round((confirmedBookings.length / MONTHLY_FIXED_SALARY_GOAL) * 100)
+      ),
+      isWithinFixedSalaryGoal: confirmedBookings.length < MONTHLY_FIXED_SALARY_GOAL,
+      washBaseCommissionTotal,
+      fieldExtrasCommissionTotal,
+      fieldExtrasRevenueTotal,
+      fieldExtrasPaidCount: paidExtras.length,
+      totalCommissionToReceive,
+      bookings: enrichedBookings,
+      extraCharges: cycleExtraCharges,
+    };
   }
 
   // ===========================================================================
@@ -1880,21 +2410,22 @@ export class SheetsService {
   ): Promise<DashboardAnalytics> {
     const nowBelem = getBelemNow(referenceDate);
     const todayIso = nowBelem.isoDate;
-    const monthKey =
-      monthKeyInput && /^\d{4}-\d{2}$/.test(monthKeyInput.trim())
-        ? monthKeyInput.trim()
-        : todayIso.slice(0, 7);
+    const cycleRange = getBillingCycleRange(monthKeyInput, referenceDate);
+    const monthKey = cycleRange.cycleKey;
 
-    const [agendamentos, bloqueios, cupons, lavadores] = await Promise.all([
+    const [agendamentos, bloqueios, cupons, lavadores, extraCharges] = await Promise.all([
       this.listAgendamentos(),
       this.listBloqueios(),
       this.listCupons(),
       this.listLavadores(),
+      this.listWasherExtraCharges({ cycleKey: monthKey }),
     ]);
 
     const monthBookings = agendamentos.filter(
-      (a) => a.Data_Servico && a.Data_Servico.slice(0, 7) === monthKey
+      (a) => a.Data_Servico && getBillingCycleKeyForDate(a.Data_Servico) === monthKey
     );
+
+    const paidFieldExtrasMonth = extraCharges.filter((e) => e.statusPagamento === 'pago');
 
     const isConfirmed = (a: AgendamentoRecord) => this.isConfirmedForMonthlyGoal(a);
     const isPending = (a: AgendamentoRecord) =>
@@ -1914,9 +2445,14 @@ export class SheetsService {
     const receitaPendentePix = Math.round(
       pendingMonth.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
     ) / 100;
-    const totalComissoesMes = Math.round(
+    const totalComissoesLavagensMes = Math.round(
       confirmedMonth.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
     ) / 100;
+    const totalFieldExtrasCommissionMes = Math.round(
+      paidFieldExtrasMonth.reduce((sum, e) => sum + (e.comissaoLavador || 0), 0) * 100
+    ) / 100;
+    const totalComissoesMes =
+      Math.round((totalComissoesLavagensMes + totalFieldExtrasCommissionMes) * 100) / 100;
     const ticketMedio =
       confirmedMonth.length > 0
         ? Math.round((faturamentoConfirmadoMes / confirmedMonth.length) * 100) / 100
@@ -1949,16 +2485,28 @@ export class SheetsService {
       return ms !== null && ms <= staleThresholdMs;
     }).length;
 
-    // Washer progress toward Meta 50
+    // Washer progress toward Meta 50 + immediate field extra commissions
     const washerProgress: DashboardWasherProgress[] = lavadores.map((w) => {
       const washerConfirmed = confirmedMonth.filter((a) => a.Unidade_Moto === w.ID_Moto);
       const confirmedCount = washerConfirmed.length;
       const completedCount = washerConfirmed.filter(
         (a) => a.Status_OS.toLowerCase() === 'concluido'
       ).length;
-      const totalCommission = Math.round(
-        washerConfirmed.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
-      ) / 100;
+      const washBaseCommission =
+        Math.round(
+          washerConfirmed.reduce((sum, a) => sum + (a.Comissao_Lavador || 0), 0) * 100
+        ) / 100;
+      const washerPaidExtras = paidFieldExtrasMonth.filter((e) => e.unidadeMoto === w.ID_Moto);
+      const fieldExtrasCommission =
+        Math.round(
+          washerPaidExtras.reduce((sum, e) => sum + (e.comissaoLavador || 0), 0) * 100
+        ) / 100;
+      const fieldExtrasRevenue =
+        Math.round(
+          washerPaidExtras.reduce((sum, e) => sum + (e.valorTotal || 0), 0) * 100
+        ) / 100;
+      const totalCommission =
+        Math.round((washBaseCommission + fieldExtrasCommission) * 100) / 100;
       const totalRevenue = Math.round(
         washerConfirmed.reduce((sum, a) => sum + (a.Valor_Total || 0), 0) * 100
       ) / 100;
@@ -1967,9 +2515,11 @@ export class SheetsService {
         100,
         Math.round((confirmedCount / MONTHLY_FIXED_SALARY_GOAL) * 100)
       );
+      const extrasSuffix =
+        fieldExtrasCommission > 0 ? ` + ${formatBRL(fieldExtrasCommission)} extras` : '';
       const statusLabel =
         confirmedCount < MONTHLY_FIXED_SALARY_GOAL
-          ? `${confirmedCount}/${MONTHLY_FIXED_SALARY_GOAL} — Salário Fixo (faltam ${MONTHLY_FIXED_SALARY_GOAL - confirmedCount})`
+          ? `${confirmedCount}/${MONTHLY_FIXED_SALARY_GOAL} — Salário Fixo (faltam ${MONTHLY_FIXED_SALARY_GOAL - confirmedCount})${extrasSuffix}`
           : `${confirmedCount}/${MONTHLY_FIXED_SALARY_GOAL} — Comissão Liberada (${formatBRL(totalCommission)})`;
 
       return {
@@ -1986,21 +2536,25 @@ export class SheetsService {
         goalLimit: MONTHLY_FIXED_SALARY_GOAL,
         progressPercent,
         isWithinFixedSalaryGoal,
+        washBaseCommission,
+        fieldExtrasCommission,
+        fieldExtrasRevenue,
         totalCommission,
         totalRevenue,
         statusLabel,
+        portalMagicLink: buildWasherPortalMagicLink(w.ID_Moto),
       };
     });
 
-    // Daily chart series: 14 days centered around today when viewing current month, or full month days
+    // Daily chart series: 14 days centered around today when viewing current cycle, or full cycle days
     const dailyMap = new Map<
       string,
       { confirmedCount: number; revenue: number; pendingCount: number }
     >();
-    const isCurrentMonth = monthKey === todayIso.slice(0, 7);
+    const isCurrentCycle = monthKey === getBillingCycleKeyForDate(todayIso);
     const seriesDates: string[] = [];
 
-    if (isCurrentMonth) {
+    if (isCurrentCycle) {
       const baseDate = new Date(`${todayIso}T12:00:00Z`);
       for (let offset = -9; offset <= 4; offset += 1) {
         const d = new Date(baseDate.getTime() + offset * 86400000);
@@ -2009,12 +2563,13 @@ export class SheetsService {
         dailyMap.set(iso, { confirmedCount: 0, revenue: 0, pendingCount: 0 });
       }
     } else {
-      const [y, m] = monthKey.split('-').map(Number);
-      const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
-      for (let day = 1; day <= daysInMonth; day += 1) {
-        const iso = `${monthKey}-${String(day).padStart(2, '0')}`;
-        seriesDates.push(iso);
-        dailyMap.set(iso, { confirmedCount: 0, revenue: 0, pendingCount: 0 });
+      let cursor = cycleRange.startDate;
+      let guard = 0;
+      while (cursor <= cycleRange.endDate && guard < 45) {
+        seriesDates.push(cursor);
+        dailyMap.set(cursor, { confirmedCount: 0, revenue: 0, pendingCount: 0 });
+        cursor = addDaysToIsoDate(cursor, 1);
+        guard += 1;
       }
     }
 
@@ -2173,6 +2728,7 @@ export class SheetsService {
 
     return {
       monthKey,
+      cycleRange,
       todayIso,
       kpis: {
         faturamentoConfirmadoMes,
@@ -2186,6 +2742,8 @@ export class SheetsService {
         pendentesMes: pendingMonth.length,
         canceladosMes: cancelledMonth.length,
         taxaConversao,
+        totalComissoesLavagensMes,
+        totalFieldExtrasCommissionMes,
         totalComissoesMes,
         agendamentosHoje: todayBookings.length,
         pendentesExpiradosCount,

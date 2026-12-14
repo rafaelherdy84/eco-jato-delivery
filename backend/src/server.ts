@@ -20,17 +20,23 @@ import {
   verifyCustomerMagicToken,
   verifyCustomerOtp,
 } from './utils/customerAuth.js';
+import { buildWasherPortalMagicLink } from './utils/washerAuth.js';
 import { sheetsService } from './services/sheetsService.js';
 import { mercadoPagoService } from './services/mercadopago.js';
 import { calendarService } from './services/calendarService.js';
 import { notificationService } from './services/notificationService.js';
 import {
+  PhotosRequiredError,
+  confirmExtraPaymentAndDispatch,
   confirmPaymentAndDispatch,
   createBookingWithPix,
   handleWasherOperationalAction,
 } from './services/bookingOrchestrator.js';
 import { whatsappAgentService } from './services/whatsappAgent.js';
+import { handleWasherIncomingWhatsApp } from './services/washerWhatsappService.js';
+import { startOperationalScheduler } from './services/schedulerService.js';
 import { createAdminRouter } from './routes/adminRoutes.js';
+import { createWasherRouter } from './routes/washerRoutes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,6 +77,8 @@ function renderWasherActionHtml(params: {
   title: string;
   subtitle: string;
   details?: string;
+  ctaUrl?: string;
+  ctaLabel?: string;
 }): string {
   const accent = params.ok ? '#0D5C4A' : '#B91C1C';
   return `<!DOCTYPE html>
@@ -85,6 +93,7 @@ function renderWasherActionHtml(params: {
     h1 { margin: 0 0 8px; font-size: 22px; color: ${accent}; }
     p { margin: 0 0 12px; line-height: 1.5; color: #36524B; }
     .box { background: #F4FAF8; border-radius: 10px; padding: 14px; font-size: 14px; white-space: pre-line; }
+    .cta { display: inline-block; margin-top: 16px; background: #0D5C4A; color: #FFF; text-decoration: none; padding: 12px 18px; border-radius: 10px; font-weight: 700; }
   </style>
 </head>
 <body>
@@ -92,6 +101,7 @@ function renderWasherActionHtml(params: {
     <h1>${params.title}</h1>
     <p>${params.subtitle}</p>
     ${params.details ? `<div class="box">${params.details}</div>` : ''}
+    ${params.ctaUrl && params.ctaLabel ? `<a class="cta" href="${params.ctaUrl}">${params.ctaLabel}</a>` : ''}
   </div>
 </body>
 </html>`;
@@ -118,6 +128,8 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
   text?: string;
   profileName?: string;
   messageId?: string;
+  hasImage?: boolean;
+  rawMessage?: Record<string, unknown>;
 } {
   // Format 1: Evolution API v2 (messages.upsert)
   if (body?.data?.key) {
@@ -134,6 +146,7 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
       return { ignore: true };
     }
     const msg = body.data.message || {};
+    const hasImage = Boolean(msg.imageMessage);
     const text = String(
       msg.conversation ||
         msg.extendedTextMessage?.text ||
@@ -141,7 +154,9 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
         msg.buttonsResponseMessage?.selectedDisplayText ||
         ''
     ).trim();
-    if (!text || isAutomatedVerificationMessage(text)) return { ignore: true };
+    if ((!text && !hasImage) || (text && isAutomatedVerificationMessage(text))) {
+      return { ignore: true };
+    }
 
     // Prefer real phone JID (@s.whatsapp.net) when WhatsApp delivers a @lid identifier
     const preferredJid =
@@ -155,6 +170,8 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
       text,
       profileName: body.data.pushName ? String(body.data.pushName) : undefined,
       messageId: String(key.id || ''),
+      hasImage,
+      rawMessage: hasImage ? body.data : undefined,
     };
   }
 
@@ -197,6 +214,9 @@ function sendFrontendHtml(res: Response, filePath: string, basePath: string): vo
       .replaceAll('src="/app.js"', `src="${basePath}/app.js"`)
       .replaceAll('href="/admin.css"', `href="${basePath}/admin.css"`)
       .replaceAll('src="/admin.js"', `src="${basePath}/admin.js"`)
+      .replaceAll('href="/lavador.css"', `href="${basePath}/lavador.css"`)
+      .replaceAll('src="/lavador.js"', `src="${basePath}/lavador.js"`)
+      .replaceAll('href="/lavador"', `href="${basePath}/lavador"`)
       .replaceAll('href="/admin"', `href="${basePath}/admin"`)
       .replaceAll('href="/"', `href="${basePath}/"`);
   }
@@ -211,7 +231,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   app.set('trust proxy', 1);
   app.use(cors());
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   const router = express.Router();
 
@@ -475,6 +495,80 @@ export function createApp(options?: { basePath?: string }): express.Express {
   });
 
   // ===========================================================================
+  // Fotos das OS & Checkout Público de Serviços Extras em Campo
+  // ===========================================================================
+
+  router.get('/api/photos/:osCode/:filename', (req: Request, res: Response) => {
+    const osCode = String(req.params.osCode || '').trim();
+    const filename = String(req.params.filename || '').trim();
+    const filePath = sheetsService.getPhotoFilePath(osCode, filename);
+    if (!filePath) {
+      res.status(404).json({ error: 'Foto não encontrada.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(filePath);
+  });
+
+  router.get('/api/public/extras/:extraId', async (req: Request, res: Response) => {
+    try {
+      const extraId = String(req.params.extraId || '').trim().toUpperCase();
+      let extraCharge = await sheetsService.getWasherExtraChargeById(extraId);
+      if (!extraCharge) {
+        res.status(404).json({ error: 'Link de pagamento extra não encontrado.' });
+        return;
+      }
+
+      // Live Mercado Pago fallback check when polling
+      if (
+        extraCharge.statusPagamento === 'aguardando_pagamento' &&
+        extraCharge.mpPaymentId &&
+        !mercadoPagoService.isDemo()
+      ) {
+        try {
+          const mp = await mercadoPagoService.getPaymentById(extraCharge.mpPaymentId);
+          if (mp && mp.status === 'approved') {
+            const confirmed = await confirmExtraPaymentAndDispatch({
+              extraId: extraCharge.id,
+              mpPaymentId: mp.id,
+            });
+            extraCharge = confirmed.extraCharge;
+          }
+        } catch {
+          // Ignore polling lookup errors
+        }
+      }
+
+      const record = await sheetsService.findAgendamentoByOsOrPhone(extraCharge.osCode);
+      const firstName = extraCharge.clienteNome.trim().split(/\s+/)[0] || 'Cliente';
+
+      res.json({
+        ok: true,
+        demoMode: env.demoMode,
+        extra: {
+          id: extraCharge.id,
+          osCode: extraCharge.osCode,
+          clientePrimeiroNome: firstName,
+          veiculo: record?.Veiculo || '',
+          placa: record?.Placa || '',
+          dataServico: extraCharge.dataServico,
+          extras: extraCharge.extras,
+          valorTotal: extraCharge.valorTotal,
+          statusPagamento: extraCharge.statusPagamento,
+          pixCopiaCola: extraCharge.pixCopiaCola,
+          qrCodeBase64: extraCharge.qrCodeBase64,
+          createdAt: extraCharge.createdAt,
+          paidAt: extraCharge.paidAt || null,
+        },
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar pagamento extra.',
+      });
+    }
+  });
+
+  // ===========================================================================
   // Washer Operational Links (Google Calendar & Email: A Caminho / Concluir)
   // ===========================================================================
 
@@ -506,7 +600,11 @@ export function createApp(options?: { basePath?: string }): express.Express {
     }
 
     try {
-      const result = await handleWasherOperationalAction({ osCode, status });
+      const result = await handleWasherOperationalAction({
+        osCode,
+        status,
+        requirePhotos: true,
+      });
       const title =
         status === 'em_deslocamento'
           ? '🛵 Status atualizado: A Caminho!'
@@ -524,6 +622,24 @@ export function createApp(options?: { basePath?: string }): express.Express {
         })
       );
     } catch (error) {
+      if (error instanceof PhotosRequiredError) {
+        const record = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+        const portalUrl = record
+          ? buildWasherPortalMagicLink(record.Unidade_Moto, record.ID_OS)
+          : `${env.baseUrl}/lavador`;
+        res.status(400).send(
+          renderWasherActionHtml({
+            ok: false,
+            title: '📸 Fotos obrigatórias pendentes',
+            subtitle: error.message,
+            details: `Antes: ${error.photoSummary.beforeCount}/4 fotos\nDepois: ${error.photoSummary.afterCount}/4 fotos\n\nEnvie as fotos pelo seu Painel do Lavador para liberar a conclusão.`,
+            ctaUrl: portalUrl,
+            ctaLabel: '📲 Abrir Painel do Lavador e Enviar Fotos',
+          })
+        );
+        return;
+      }
+
       res.status(404).send(
         renderWasherActionHtml({
           ok: false,
@@ -584,6 +700,29 @@ export function createApp(options?: { basePath?: string }): express.Express {
         return;
       }
 
+      // Detecta se o pagamento Pix é de um Serviço Extra em campo (EXT-...)
+      const extRef = (paymentInfo.externalReference || '').trim().toUpperCase();
+      const matchedExtra =
+        extRef.startsWith('EXT-')
+          ? await sheetsService.getWasherExtraChargeById(extRef)
+          : await sheetsService.findWasherExtraChargeByPaymentId(paymentInfo.id);
+
+      if (matchedExtra) {
+        const extraDispatch = await confirmExtraPaymentAndDispatch({
+          extraId: matchedExtra.id,
+          mpPaymentId: paymentInfo.id,
+        });
+        res.status(200).json({
+          processed: true,
+          kind: 'field_extra',
+          alreadyConfirmed: extraDispatch.alreadyConfirmed,
+          extraId: extraDispatch.extraCharge.id,
+          osCode: extraDispatch.record.ID_OS,
+          commissionCredited: extraDispatch.extraCharge.comissaoLavador,
+        });
+        return;
+      }
+
       const dispatch = await confirmPaymentAndDispatch({
         idOs: paymentInfo.externalReference || undefined,
         mpPaymentId: paymentInfo.id,
@@ -605,7 +744,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
   });
 
   // ===========================================================================
-  // Webhook: WhatsApp (Evolution API / Z-API) -> Agente IA Gemini
+  // Webhook: WhatsApp (Evolution API / Z-API) -> Canal do Lavador OU Agente IA Cliente
   // ===========================================================================
 
   router.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
@@ -620,7 +759,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
       }
 
       const parsed = parseWhatsAppWebhook(req.body || {});
-      if (parsed.ignore || !parsed.phone || !parsed.text) {
+      if (parsed.ignore || !parsed.phone) {
         res.status(200).json({ ignored: true });
         return;
       }
@@ -630,6 +769,34 @@ export function createApp(options?: { basePath?: string }): express.Express {
         return;
       }
 
+      // 1. Verifica primeiro se quem enviou a mensagem é um LAVADOR ATIVO cadastrado
+      const matchedWasher = await sheetsService.findLavadorByPhone(parsed.phone);
+      if (matchedWasher) {
+        void notificationService.sendWhatsAppPresence(parsed.phone, 'composing', 3000);
+        const washerReply = await handleWasherIncomingWhatsApp({
+          washer: matchedWasher,
+          text: parsed.text || '',
+          hasImage: parsed.hasImage,
+          rawMessage: parsed.rawMessage,
+        });
+        await notificationService.sendWhatsAppBubbles(parsed.phone, washerReply.bubbles);
+        res.status(200).json({
+          ok: true,
+          mode: 'washer',
+          idMoto: matchedWasher.ID_Moto,
+          action: washerReply.action,
+          bubblesSent: washerReply.bubbles.length,
+        });
+        return;
+      }
+
+      // Se for cliente enviando mídia sem texto, ignorar silenciosamente
+      if (!parsed.text) {
+        res.status(200).json({ ignored: true });
+        return;
+      }
+
+      // 2. Fluxo normal de atendimento consultivo ao CLIENTE
       // Mostra "digitando..." imediatamente no WhatsApp do cliente enquanto a IA processa
       void notificationService.sendWhatsAppPresence(parsed.phone, 'composing', 4500);
 
@@ -657,6 +824,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
       res.status(200).json({
         ok: true,
+        mode: 'customer',
         bubblesSent: reply.bubbles.length,
         isolatedPixSent: Boolean(reply.isolatedPixCode),
         osCode: reply.osCode || null,
@@ -734,6 +902,34 @@ export function createApp(options?: { basePath?: string }): express.Express {
       }
     });
 
+    router.post('/api/demo/confirm-extra-pix/:extraId', async (req: Request, res: Response) => {
+      try {
+        const extraId = String(req.params.extraId || '').trim().toUpperCase();
+        const extra = await sheetsService.getWasherExtraChargeById(extraId);
+        if (!extra) {
+          res.status(404).json({ error: `Cobrança extra ${extraId} não encontrada.` });
+          return;
+        }
+        if (extra.mpPaymentId) {
+          mercadoPagoService.markDemoPaymentApproved(extra.mpPaymentId);
+        }
+        const dispatch = await confirmExtraPaymentAndDispatch({
+          extraId: extra.id,
+          mpPaymentId: extra.mpPaymentId || `DEMO-EXT-${Date.now()}`,
+        });
+        res.json({
+          ok: true,
+          alreadyConfirmed: dispatch.alreadyConfirmed,
+          extraCharge: dispatch.extraCharge,
+          record: dispatch.record,
+        });
+      } catch (error) {
+        res.status(400).json({
+          error: error instanceof Error ? error.message : 'Erro ao confirmar Pix do extra.',
+        });
+      }
+    });
+
     router.get('/api/demo/inspector', async (_req: Request, res: Response) => {
       const agendamentos = await sheetsService.listAgendamentos();
       res.json({
@@ -745,9 +941,10 @@ export function createApp(options?: { basePath?: string }): express.Express {
   }
 
   // ===========================================================================
-  // Admin Management Dashboard API (/api/admin/*)
+  // Washer Portal API (/api/washer/*) & Admin Management Dashboard API (/api/admin/*)
   // ===========================================================================
 
+  router.use('/api/washer', createWasherRouter());
   router.use('/api/admin', createAdminRouter());
 
   // ===========================================================================
@@ -759,6 +956,14 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.get(['/admin', '/admin/*'], (req: Request, res: Response) => {
     sendFrontendHtml(res, path.join(frontendDir, 'admin.html'), resolveRequestBasePath(req));
+  });
+
+  router.get(['/lavador', '/lavador/*'], (req: Request, res: Response) => {
+    sendFrontendHtml(res, path.join(frontendDir, 'lavador.html'), resolveRequestBasePath(req));
+  });
+
+  router.get('/pagar-extra/:extraId', (req: Request, res: Response) => {
+    sendFrontendHtml(res, path.join(frontendDir, 'pagar-extra.html'), resolveRequestBasePath(req));
   });
 
   router.get('*', (req: Request, res: Response) => {
@@ -792,5 +997,6 @@ if (isDirectExecution) {
     console.log(`   • Modo Demo: ${env.demoMode ? 'ATIVO (banco local + Pix simulado)' : 'DESATIVADO (produção)'}`);
     console.log(`   • Fuso Horário: ${env.timezone} (${getBelemNow().isoDateTime})`);
     console.log(`   • IA WhatsApp: ${env.gemini.apiKey ? `Gemini (${env.gemini.model})` : 'Simulador Consultivo (adicione GEMINI_API_KEY)'}\n`);
+    startOperationalScheduler();
   });
 }

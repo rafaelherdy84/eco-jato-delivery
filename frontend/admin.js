@@ -474,15 +474,19 @@
       staleBanner.classList.add('hidden');
     }
 
+    const cycleSub = analytics.cycleRange
+      ? `Ciclo ${analytics.cycleRange.label} (fecha ${analytics.cycleRange.closingDateBR})`
+      : analytics.monthKey;
+
     // KPI Cards
     $('kpi-grid').innerHTML = `
       <div class="kpi-card accent">
         <div class="kpi-label"><span>Faturamento Confirmado (${analytics.monthKey})</span><span>💰</span></div>
         <div class="kpi-value">${formatBRL(kpis.faturamentoConfirmadoMes)}</div>
-        <div class="kpi-sub">Hoje: ${formatBRL(kpis.faturamentoHoje)} • Ticket médio: ${formatBRL(kpis.ticketMedio)}</div>
+        <div class="kpi-sub">Hoje: ${formatBRL(kpis.faturamentoHoje)} • ${escapeHtml(cycleSub)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label"><span>Lavagens no Mês</span><span>🚗</span></div>
+        <div class="kpi-label"><span>Lavagens no Ciclo</span><span>🚗</span></div>
         <div class="kpi-value">${kpis.confirmadosMes}</div>
         <div class="kpi-sub">${kpis.concluidosMes} concluídas • ${kpis.emDeslocamentoMes} a caminho • ${kpis.agendamentosHoje} hoje</div>
       </div>
@@ -492,9 +496,9 @@
         <div class="kpi-sub">${kpis.pendentesMes} pedido(s) aguardando • Conversão: ${kpis.taxaConversao}%</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label"><span>Comissões Pós-Meta (Mês)</span><span>🛵</span></div>
+        <div class="kpi-label"><span>Comissões no Ciclo</span><span>🛵</span></div>
         <div class="kpi-value">${formatBRL(kpis.totalComissoesMes)}</div>
-        <div class="kpi-sub">${kpis.lavadoresAtivos} unidade(s) ativa(s) • ${kpis.cuponsAtivos} cupons ativos</div>
+        <div class="kpi-sub">Lavagens: ${formatBRL(kpis.totalComissoesLavagensMes || 0)} • Extras Campo: ${formatBRL(kpis.totalFieldExtrasCommissionMes || 0)}</div>
       </div>
     `;
 
@@ -698,6 +702,10 @@
             `<button class="btn btn-danger btn-xs" data-booking-action="cancel" data-os="${escapeHtml(b.ID_OS)}">Cancelar</button>`
           );
         }
+        const pc = b.photosCount || { before: 0, after: 0, requiredPerStage: 4, readyToComplete: false };
+        actionBtns.push(
+          `<button class="btn ${pc.readyToComplete ? 'btn-success' : 'btn-outline'} btn-xs" data-booking-action="photos" data-os="${escapeHtml(b.ID_OS)}" title="Ver fotos antes e depois">📸 ${pc.before}/${pc.requiredPerStage} • ${pc.after}/${pc.requiredPerStage}</button>`
+        );
         if (waLink) {
           actionBtns.push(
             `<a class="btn btn-outline btn-xs" href="${escapeHtml(waLink)}" target="_blank" rel="noopener">💬 WhatsApp</a>`
@@ -795,9 +803,49 @@
         const text = `OS ${booking.ID_OS} (${booking.Cliente_Nome})\n• A Caminho: ${booking.actionLinks.aCaminhoUrl}\n• Concluir: ${booking.actionLinks.concluirUrl}`;
         await navigator.clipboard.writeText(text);
         showToast('Links operacionais do lavador copiados!');
+      } else if (action === 'photos') {
+        await openOsPhotosModal(booking);
       }
     } catch (err) {
       showToast(err.message || 'Falha ao executar ação.', 'error');
+    }
+  }
+
+  async function openOsPhotosModal(booking) {
+    $('modal-photos-title').textContent = `📸 Fotos da OS ${booking.ID_OS}`;
+    $('modal-photos-subtitle').textContent = `${booking.Cliente_Nome} • ${booking.Veiculo} (${booking.Placa}) • ${formatISOToBR(booking.Data_Servico)} ${booking.Horario}`;
+    $('mp-before-grid').innerHTML = `<div class="empty-state">Carregando...</div>`;
+    $('mp-after-grid').innerHTML = `<div class="empty-state">Carregando...</div>`;
+    openModal('modal-os-photos');
+
+    try {
+      const data = await api(`/api/admin/bookings/${encodeURIComponent(booking.ID_OS)}/photos`);
+      const before = (data.photos || []).filter((p) => p.stage === 'before');
+      const after = (data.photos || []).filter((p) => p.stage === 'after');
+      const req = data.requiredPerStage || 4;
+
+      $('mp-before-count').textContent = `${before.length}/${req}`;
+      $('mp-after-count').textContent = `${after.length}/${req}`;
+
+      const renderGrid = (items) =>
+        items.length === 0
+          ? `<div class="empty-state">Nenhuma foto enviada nesta etapa ainda.</div>`
+          : items
+              .map((p) => {
+                const url = `${API_BASE}${p.relativeUrl}`;
+                return `
+                  <a class="admin-photo-thumb" href="${escapeHtml(url)}" target="_blank" rel="noopener" title="Abrir foto em tamanho real (${escapeHtml(p.uploadedAt)})">
+                    <img src="${escapeHtml(url)}" alt="Foto OS ${escapeHtml(booking.ID_OS)}" loading="lazy" />
+                  </a>
+                `;
+              })
+              .join('');
+
+      $('mp-before-grid').innerHTML = renderGrid(before);
+      $('mp-after-grid').innerHTML = renderGrid(after);
+    } catch (err) {
+      $('mp-before-grid').innerHTML = `<div class="alert-error">${escapeHtml(err.message || 'Erro ao carregar fotos.')}</div>`;
+      $('mp-after-grid').innerHTML = '';
     }
   }
 
@@ -1095,7 +1143,7 @@
 
             <div>
               <div class="progress-meta" style="margin-bottom:5px;">
-                <span>Meta mensal (${state.month})</span>
+                <span>Meta do ciclo (${state.month})</span>
                 <strong>${m.confirmedCount}/${m.goalLimit}</strong>
               </div>
               <div class="progress-bar-bg">
@@ -1103,11 +1151,21 @@
               </div>
               <div class="progress-meta">
                 <span>${escapeHtml(m.statusLabel)}</span>
-                <strong>${formatBRL(m.totalRevenue)}</strong>
+                <strong>Receita: ${formatBRL(m.totalRevenue)}</strong>
+              </div>
+              <div class="progress-meta" style="margin-top:4px;">
+                <span>Comissão Lavagens: <strong>${formatBRL(m.washBaseCommission || 0)}</strong> • Extras Campo: <strong style="color:#059669;">${formatBRL(m.fieldExtrasCommission || 0)}</strong></span>
+                <strong>Total a pagar: ${formatBRL(m.totalCommission || 0)}</strong>
               </div>
             </div>
 
             <div class="washer-card-actions">
+              ${
+                m.portalMagicLink
+                  ? `<button class="btn btn-primary btn-xs" data-washer-copy-link="${escapeHtml(m.portalMagicLink)}">🔗 Link Painel</button>`
+                  : ''
+              }
+              <button class="btn btn-outline btn-xs" data-washer-briefing="${escapeHtml(w.ID_Moto)}">☀️ Enviar Agenda</button>
               <button class="btn btn-outline btn-xs" data-washer-edit="${escapeHtml(w.ID_Moto)}">✏️ Editar</button>
               <button class="btn btn-outline btn-xs" data-washer-toggle="${escapeHtml(w.ID_Moto)}">
                 ${w.Status === 'ativo' ? '⏸️ Desativar' : '▶️ Ativar'}
@@ -1568,7 +1626,43 @@
 
     // Washers tab
     $('open-new-washer-btn').addEventListener('click', () => openWasherModal(null));
+    $('send-daily-briefing-btn').addEventListener('click', async () => {
+      if (!confirm('Enviar agora o resumo de agendamentos de hoje no WhatsApp de todos os lavadores ativos?')) return;
+      try {
+        const res = await api('/api/admin/washers/send-daily-briefing', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        showToast(`☀️ Resumo enviado para ${res.sentCount} lavador(es)!`);
+      } catch (err) {
+        showToast(err.message || 'Erro ao disparar resumo diário.', 'error');
+      }
+    });
     $('washers-grid').addEventListener('click', async (e) => {
+      const copyLinkBtn = e.target.closest('[data-washer-copy-link]');
+      if (copyLinkBtn) {
+        try {
+          await navigator.clipboard.writeText(copyLinkBtn.dataset.washerCopyLink);
+          showToast('🔗 Link direto do Painel do Lavador copiado!');
+        } catch {
+          showToast('Não foi possível copiar o link.', 'error');
+        }
+        return;
+      }
+      const briefingBtn = e.target.closest('[data-washer-briefing]');
+      if (briefingBtn) {
+        const idMoto = briefingBtn.dataset.washerBriefing;
+        try {
+          const res = await api('/api/admin/washers/send-daily-briefing', {
+            method: 'POST',
+            body: JSON.stringify({ idMoto }),
+          });
+          showToast(`☀️ Agenda de hoje enviada para ${idMoto} (${res.sentCount} envio)!`);
+        } catch (err) {
+          showToast(err.message || 'Erro ao enviar agenda.', 'error');
+        }
+        return;
+      }
       const editBtn = e.target.closest('[data-washer-edit]');
       if (editBtn) {
         const w = state.washers.find((item) => item.ID_Moto === editBtn.dataset.washerEdit);

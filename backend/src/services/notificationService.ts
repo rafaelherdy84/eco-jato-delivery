@@ -4,10 +4,13 @@ import { formatBRL } from '../config/catalog.js';
 import { formatISOToBR, normalizePhoneBR } from '../utils/dateNormalizer.js';
 import { buildWasherActionLinks } from '../utils/actionLinks.js';
 import { buildCustomerMagicLink } from '../utils/customerAuth.js';
-import type {
-  AgendamentoRecord,
-  CommissionCalculation,
-  LavadorRecord,
+import { buildWasherPortalMagicLink } from '../utils/washerAuth.js';
+import {
+  REQUIRED_PHOTOS_PER_STAGE,
+  type AgendamentoRecord,
+  type CommissionCalculation,
+  type LavadorRecord,
+  type WasherExtraChargeRecord,
 } from './sheetsService.js';
 
 export interface OutboundMessageLog {
@@ -287,6 +290,237 @@ export class NotificationService {
     ].join('\n');
 
     await this.sendWhatsAppText(params.phone, message);
+  }
+
+  public async downloadWhatsAppMediaBase64(
+    rawMessage: Record<string, unknown>
+  ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    if (env.demoMode || env.whatsapp.provider !== 'evolution') return null;
+    if (!env.whatsapp.evolutionUrl || !env.whatsapp.evolutionApiKey) return null;
+
+    try {
+      const url = `${env.whatsapp.evolutionUrl}/chat/getBase64FromMediaMessage/${encodeURIComponent(
+        env.whatsapp.evolutionInstance
+      )}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: env.whatsapp.evolutionApiKey,
+        },
+        body: JSON.stringify({
+          message: rawMessage,
+          convertToMp4: false,
+        }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { base64?: string; mimetype?: string };
+      if (!data.base64) return null;
+      const cleanB64 = data.base64.replace(/^data:[^;]+;base64,/, '');
+      const buffer = Buffer.from(cleanB64, 'base64');
+      if (buffer.length === 0 || buffer.length > 6 * 1024 * 1024) return null;
+      return {
+        buffer,
+        mimeType: data.mimetype || 'image/jpeg',
+      };
+    } catch (error) {
+      console.warn('[WhatsApp] Falha ao baixar mídia recebida:', error);
+      return null;
+    }
+  }
+
+  // ===========================================================================
+  // Notificações Operacionais para o Lavador (WhatsApp) + Extras em Campo
+  // ===========================================================================
+
+  private buildGoogleMapsLink(address: string): string {
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`;
+  }
+
+  public async notifyWasherNewBookingWhatsApp(params: {
+    record: AgendamentoRecord;
+    washer: LavadorRecord;
+    commission: CommissionCalculation;
+  }): Promise<void> {
+    const { record, washer, commission } = params;
+    if (!washer.Telefone) return;
+
+    const firstName = washer.Nome.trim().split(/\s+/)[0] || washer.ID_Moto;
+    const extrasLine = record.Extras_Adicionais
+      ? `\n✨ *Extras:* ${record.Extras_Adicionais}`
+      : '';
+    const portalLink = buildWasherPortalMagicLink(washer.ID_Moto, record.ID_OS);
+    const mapsLink = this.buildGoogleMapsLink(record.Endereco);
+
+    const message = [
+      `🛵 *Novo agendamento confirmado, ${firstName}!*`,
+      ``,
+      `🧾 *OS:* ${record.ID_OS}`,
+      `📅 *Data:* ${formatISOToBR(record.Data_Servico)} às *${record.Horario}*`,
+      `👤 *Cliente:* ${record.Cliente_Nome} (${record.Cliente_Whats})`,
+      `🚗 *Veículo:* ${record.Veiculo} — Placa *${record.Placa}*`,
+      `🧼 *Serviço:* ${record.Servico}${extrasLine}`,
+      `📍 *Endereço:* ${record.Endereco}`,
+      `🗺️ *Mapa:* ${mapsLink}`,
+      `💰 *Valor Pix:* ${formatBRL(record.Valor_Total)}`,
+      `📊 *Meta/Comissão:* ${commission.operationalLabel}`,
+      ``,
+      `📸 *Obrigatório:* registre *${REQUIRED_PHOTOS_PER_STAGE} fotos ANTES* e *${REQUIRED_PHOTOS_PER_STAGE} fotos DEPOIS* pelo seu painel para concluir o serviço.`,
+      ``,
+      `📲 *Abrir Painel do Lavador:*`,
+      portalLink,
+    ].join('\n');
+
+    await this.sendWhatsAppText(washer.Telefone, message);
+  }
+
+  public buildWasherDailyScheduleText(params: {
+    washer: LavadorRecord;
+    dateIso: string;
+    bookings: AgendamentoRecord[];
+  }): string {
+    const { washer, dateIso, bookings } = params;
+    const firstName = washer.Nome.trim().split(/\s+/)[0] || washer.ID_Moto;
+    const dateBR = formatISOToBR(dateIso);
+    const portalLink = buildWasherPortalMagicLink(washer.ID_Moto);
+
+    if (bookings.length === 0) {
+      return [
+        `☀️ *Bom dia, ${firstName}! Agenda de hoje (${dateBR})*`,
+        ``,
+        `Por enquanto você não tem lavagens agendadas para hoje na unidade *${washer.ID_Moto}*.`,
+        `Assim que entrar um novo agendamento confirmado, aviso você na hora por aqui! 🛵`,
+        ``,
+        `📲 *Seu Painel (agenda e comissões do ciclo):*`,
+        portalLink,
+      ].join('\n');
+    }
+
+    const sorted = [...bookings].sort((a, b) => a.Horario.localeCompare(b.Horario));
+    const lines = sorted.map((b, idx) => {
+      const extras = b.Extras_Adicionais ? `\n   ✨ Extras: ${b.Extras_Adicionais}` : '';
+      const statusBadge =
+        b.Status_OS === 'concluido'
+          ? '✅ Concluído'
+          : b.Status_OS === 'em_deslocamento'
+            ? '🛵 A Caminho'
+            : b.Status_OS === 'aguardando_pagamento'
+              ? '⏳ Aguardando Pix'
+              : '🟢 Confirmado';
+      return [
+        `*${idx + 1}) ${b.Horario} — ${b.ID_OS}* (${statusBadge})`,
+        `   👤 ${b.Cliente_Nome} (${b.Cliente_Whats})`,
+        `   🚗 ${b.Veiculo} (${b.Placa})`,
+        `   🧼 ${b.Servico}${extras}`,
+        `   📍 ${b.Endereco}`,
+        `   🗺️ ${this.buildGoogleMapsLink(b.Endereco)}`,
+      ].join('\n');
+    });
+
+    return [
+      `☀️ *Bom dia, ${firstName}! Sua rota de hoje (${dateBR})*`,
+      `Você tem *${sorted.length} agendamento(s)* na unidade *${washer.ID_Moto}*:`,
+      ``,
+      ...lines,
+      ``,
+      `📸 Lembre-se de registrar *${REQUIRED_PHOTOS_PER_STAGE} fotos ANTES* e *${REQUIRED_PHOTOS_PER_STAGE} fotos DEPOIS* no painel para concluir cada lavagem e de oferecer extras para turbinar sua comissão!`,
+      ``,
+      `📲 *Abrir Painel do Lavador:*`,
+      portalLink,
+    ].join('\n');
+  }
+
+  public async notifyWasherDailyScheduleWhatsApp(params: {
+    washer: LavadorRecord;
+    dateIso: string;
+    bookings: AgendamentoRecord[];
+  }): Promise<void> {
+    if (!params.washer.Telefone) return;
+    const message = this.buildWasherDailyScheduleText(params);
+    await this.sendWhatsAppText(params.washer.Telefone, message);
+  }
+
+  public async sendWasherOtpWhatsApp(params: {
+    washer: LavadorRecord;
+    code: string;
+    expiresInMinutes: number;
+  }): Promise<void> {
+    if (!params.washer.Telefone) return;
+    const firstName = params.washer.Nome.trim().split(/\s+/)[0] || params.washer.ID_Moto;
+    const message = [
+      `🔐 *Código de acesso — Painel do Lavador Eco Jato*`,
+      ``,
+      `Olá, ${firstName}! Digite este código para entrar no seu painel:`,
+      ``,
+      `👉 *${params.code}*`,
+      ``,
+      `Válido por ${params.expiresInMinutes} minutos.`,
+    ].join('\n');
+    await this.sendWhatsAppText(params.washer.Telefone, message);
+  }
+
+  public async sendCustomerExtraPaymentLinkWhatsApp(params: {
+    record: AgendamentoRecord;
+    extraCharge: WasherExtraChargeRecord;
+    paymentUrl: string;
+  }): Promise<void> {
+    const { record, extraCharge, paymentUrl } = params;
+    const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'cliente';
+    const extrasList = extraCharge.extras.map((e) => `• ${e}`).join('\n');
+
+    const bubble1 = [
+      `✨ *Serviço Extra Adicionado — Eco Jato Delivery*`,
+      ``,
+      `Olá, ${firstName}! Conforme combinado no atendimento do seu *${record.Veiculo}* (OS *${record.ID_OS}*), geramos o Pix para:`,
+      extrasList,
+      ``,
+      `💰 *Total do Extra:* ${formatBRL(extraCharge.valorTotal)}`,
+      ``,
+      `🔗 *Pague pelo QR Code / Link:*`,
+      paymentUrl,
+      ``,
+      `Ou copie o código *Pix Copia e Cola* na próxima mensagem. Assim que cair, confirmamos automaticamente! 💚`,
+    ].join('\n');
+
+    await this.sendWhatsAppBubbles(record.Cliente_Whats, [bubble1, extraCharge.pixCopiaCola]);
+  }
+
+  public async notifyCustomerExtraPaidWhatsApp(params: {
+    record: AgendamentoRecord;
+    extraCharge: WasherExtraChargeRecord;
+  }): Promise<void> {
+    const { record, extraCharge } = params;
+    const message = [
+      `✅ *Pagamento do Serviço Extra confirmado!*`,
+      ``,
+      `Recebemos seu Pix de *${formatBRL(extraCharge.valorTotal)}* referente a *${extraCharge.extras.join(', ')}* na OS *${record.ID_OS}* (${record.Veiculo}).`,
+      `Nosso lavador já foi avisado para executar o serviço com capricho! 💚`,
+    ].join('\n');
+    await this.sendWhatsAppText(record.Cliente_Whats, message);
+  }
+
+  public async notifyWasherExtraPaidWhatsApp(params: {
+    washer: LavadorRecord;
+    record: AgendamentoRecord;
+    extraCharge: WasherExtraChargeRecord;
+  }): Promise<void> {
+    const { washer, record, extraCharge } = params;
+    if (!washer.Telefone) return;
+    const firstName = washer.Nome.trim().split(/\s+/)[0] || washer.ID_Moto;
+    const portalLink = buildWasherPortalMagicLink(washer.ID_Moto, record.ID_OS);
+
+    const message = [
+      `💰 *Extra pago via Pix, ${firstName}! Comissão creditada!*`,
+      ``,
+      `🧾 *OS:* ${record.ID_OS} (${record.Cliente_Nome} — ${record.Veiculo})`,
+      `✨ *Extra(s):* ${extraCharge.extras.join(', ')}`,
+      `💳 *Pago pelo cliente:* ${formatBRL(extraCharge.valorTotal)}`,
+      `🏆 *Sua comissão garantida:* *${formatBRL(extraCharge.comissaoLavador)}*`,
+      ``,
+      `Pode caprichar no serviço! Acompanhe no seu painel:`,
+      portalLink,
+    ].join('\n');
+    await this.sendWhatsAppText(washer.Telefone, message);
   }
 
   // ===========================================================================

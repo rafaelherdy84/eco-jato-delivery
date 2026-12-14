@@ -17,10 +17,11 @@ import {
 } from '../utils/adminAuth.js';
 import { buildWasherActionLinks } from '../utils/actionLinks.js';
 import { getBelemNow, normalizeDateToISO } from '../utils/dateNormalizer.js';
-import { sheetsService } from '../services/sheetsService.js';
+import { REQUIRED_PHOTOS_PER_STAGE, sheetsService } from '../services/sheetsService.js';
 import { mercadoPagoService } from '../services/mercadopago.js';
 import { calendarService } from '../services/calendarService.js';
 import { notificationService } from '../services/notificationService.js';
+import { sendDailyWasherBriefings } from '../services/schedulerService.js';
 import {
   confirmPaymentAndDispatch,
   createBookingWithPix,
@@ -247,7 +248,11 @@ export function createAdminRouter(): Router {
       const washerFilter = String(req.query.washer || '').trim().toUpperCase();
       const search = String(req.query.search || '').trim().toLowerCase();
 
-      const all = await sheetsService.listAgendamentos();
+      const [all, allPhotos, allFieldExtras] = await Promise.all([
+        sheetsService.listAgendamentos(),
+        sheetsService.listOsPhotos(),
+        sheetsService.listWasherExtraCharges(),
+      ]);
       const nowMs = Date.now();
       const staleThresholdMs = nowMs - 30 * 60 * 1000;
 
@@ -297,9 +302,27 @@ export function createAdminRouter(): Router {
             createdMs !== null &&
             createdMs <= staleThresholdMs;
 
+          const itemPhotos = allPhotos.filter(
+            (p) => p.osCode.toUpperCase() === item.ID_OS.toUpperCase()
+          );
+          const beforeCount = itemPhotos.filter((p) => p.stage === 'before').length;
+          const afterCount = itemPhotos.filter((p) => p.stage === 'after').length;
+          const itemFieldExtras = allFieldExtras.filter(
+            (e) => e.osCode.toUpperCase() === item.ID_OS.toUpperCase()
+          );
+
           return {
             ...item,
             isStalePending,
+            photosCount: {
+              before: beforeCount,
+              after: afterCount,
+              requiredPerStage: REQUIRED_PHOTOS_PER_STAGE,
+              readyToComplete:
+                beforeCount >= REQUIRED_PHOTOS_PER_STAGE &&
+                afterCount >= REQUIRED_PHOTOS_PER_STAGE,
+            },
+            fieldExtras: itemFieldExtras,
             actionLinks: {
               aCaminhoUrl: links.aCaminhoUrl,
               concluirUrl: links.concluirUrl,
@@ -412,13 +435,36 @@ export function createAdminRouter(): Router {
     }
   });
 
+  router.get('/bookings/:osCode/photos', async (req: Request, res: Response) => {
+    try {
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const summary = await sheetsService.getOsPhotoSummary(osCode);
+      res.json({
+        ok: true,
+        ...summary,
+        photos: summary.photos.map((p) => ({
+          ...p,
+          relativeUrl: `/api/photos/${encodeURIComponent(p.osCode)}/${encodeURIComponent(p.filename)}`,
+        })),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar fotos da OS.',
+      });
+    }
+  });
+
   router.post('/bookings/:osCode/status', async (req: Request, res: Response) => {
     try {
       const osCode = String(req.params.osCode || '').trim();
       const status = String(req.body?.status || '').trim().toLowerCase();
 
       if (status === 'em_deslocamento' || status === 'concluido') {
-        const result = await handleWasherOperationalAction({ osCode, status });
+        const result = await handleWasherOperationalAction({
+          osCode,
+          status,
+          requirePhotos: false,
+        });
         res.json({ ok: true, changed: result.changed, booking: result.record });
         return;
       }
@@ -654,11 +700,27 @@ export function createAdminRouter(): Router {
 
       res.json({
         monthKey: analytics.monthKey,
+        cycleRange: analytics.cycleRange,
         washers: enriched,
       });
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Erro ao listar lavadores.',
+      });
+    }
+  });
+
+  router.post('/washers/send-daily-briefing', async (req: Request, res: Response) => {
+    try {
+      const idMoto = req.body?.idMoto ? String(req.body.idMoto).trim().toUpperCase() : undefined;
+      const result = await sendDailyWasherBriefings({
+        force: true,
+        idMoto,
+      });
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao enviar resumo diário.',
       });
     }
   });

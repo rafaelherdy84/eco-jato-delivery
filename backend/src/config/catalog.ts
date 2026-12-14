@@ -138,6 +138,34 @@ export const EXTRA_SERVICES: readonly ExtraService[] = [
   },
 ];
 
+/**
+ * Extras adicionais disponíveis para upsell em campo no Painel do Lavador
+ * (inclui todos os EXTRA_SERVICES + upgrade de aplicação de cera no local).
+ */
+export const FIELD_UPSELL_ONLY_EXTRAS: readonly ExtraService[] = [
+  {
+    id: 'upgrade_cera_hatch_sedan',
+    officialName: 'Aplicação de Cera Protetora – Hatch / Sedan',
+    price: 40.0,
+    commission: 14.0,
+    shortDescription: 'Upgrade de enceramento protetor no local para veículos Hatch / Sedan.',
+    upsellHint: 'Ideal quando o cliente agendou Lavagem Padrão sem cera.',
+  },
+  {
+    id: 'upgrade_cera_suv_picape',
+    officialName: 'Aplicação de Cera Protetora – SUV / Picape',
+    price: 50.0,
+    commission: 17.0,
+    shortDescription: 'Upgrade de enceramento protetor no local para veículos SUV / Picape.',
+    upsellHint: 'Ideal quando o cliente agendou Lavagem Padrão sem cera.',
+  },
+];
+
+export const ALL_WASHER_FIELD_EXTRAS: readonly ExtraService[] = [
+  ...EXTRA_SERVICES,
+  ...FIELD_UPSELL_ONLY_EXTRAS,
+];
+
 function normalizeKey(value: string): string {
   return value
     .normalize('NFD')
@@ -180,17 +208,18 @@ export function resolveBaseService(input: string): BaseService | null {
   return null;
 }
 
-export function resolveExtraService(input: string): ExtraService | null {
+export function resolveExtraService(input: string, includeFieldUpgrades = false): ExtraService | null {
   if (!input || !input.trim()) return null;
   const trimmed = input.trim();
+  const pool = includeFieldUpgrades ? ALL_WASHER_FIELD_EXTRAS : EXTRA_SERVICES;
 
-  const exact = EXTRA_SERVICES.find(
+  const exact = pool.find(
     (e) => e.id === trimmed || e.officialName === trimmed
   );
   if (exact) return exact;
 
   const key = normalizeKey(trimmed);
-  const normalizedMatch = EXTRA_SERVICES.find(
+  const normalizedMatch = pool.find(
     (e) => normalizeKey(e.officialName) === key || normalizeKey(e.id) === key
   );
   if (normalizedMatch) return normalizedMatch;
@@ -200,6 +229,11 @@ export function resolveExtraService(input: string): ExtraService | null {
   if (key.includes('cristaliza') || key.includes('vidro')) return EXTRA_SERVICES[1];
   if (key.includes('plastico') || key.includes('revitaliza')) return EXTRA_SERVICES[2];
   if (key.includes('piche')) return EXTRA_SERVICES[3];
+  if (includeFieldUpgrades && key.includes('cera')) {
+    return key.includes('suv') || key.includes('picape')
+      ? FIELD_UPSELL_ONLY_EXTRAS[1]
+      : FIELD_UPSELL_ONLY_EXTRAS[0];
+  }
 
   return null;
 }
