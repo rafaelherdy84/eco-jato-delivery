@@ -129,10 +129,109 @@
   // Auth & Boot
   // ===========================================================================
 
+  function renderAdminUser(user) {
+    const pill = $('admin-user-pill');
+    if (!user || (!user.email && !user.name)) {
+      pill.classList.add('hidden');
+      return;
+    }
+    $('admin-user-name').textContent = user.name || 'Gestor';
+    $('admin-user-email').textContent = user.email || (user.authMethod === 'password' ? 'Login por senha' : '');
+    const avatar = $('admin-user-avatar');
+    if (user.picture) {
+      avatar.src = user.picture;
+      avatar.classList.remove('hidden');
+    } else {
+      avatar.classList.add('hidden');
+    }
+    pill.classList.remove('hidden');
+  }
+
+  function loadGoogleIdentityScript(clientId) {
+    const initBtn = () => {
+      if (!window.google?.accounts?.id) return;
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: handleGoogleCredentialResponse,
+        auto_select: false,
+        cancel_on_tap_outside: true,
+      });
+      const container = $('google-signin-btn');
+      container.innerHTML = '';
+      window.google.accounts.id.renderButton(container, {
+        theme: 'outline',
+        size: 'large',
+        type: 'standard',
+        shape: 'rectangular',
+        text: 'signin_with',
+        logo_alignment: 'left',
+        width: 340,
+        locale: 'pt-BR',
+      });
+    };
+
+    if (window.google?.accounts?.id) {
+      initBtn();
+      return;
+    }
+
+    if (document.getElementById('google-gsi-script')) return;
+    const script = document.createElement('script');
+    script.id = 'google-gsi-script';
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = initBtn;
+    document.head.appendChild(script);
+  }
+
+  async function handleGoogleCredentialResponse(response) {
+    $('login-error').classList.add('hidden');
+    if (!response?.credential) {
+      $('login-error').textContent = 'Não foi possível obter a credencial do Google.';
+      $('login-error').classList.remove('hidden');
+      return;
+    }
+
+    try {
+      const data = await api('/api/admin/login/google', {
+        method: 'POST',
+        body: JSON.stringify({ credential: response.credential }),
+      });
+      state.token = data.token;
+      localStorage.setItem(TOKEN_KEY, data.token);
+      renderAdminUser(data.user);
+      showAppShell();
+      await loadAllData();
+      showToast(`Bem-vindo, ${data.user?.name || 'Gestor'}!`);
+    } catch (err) {
+      $('login-error').textContent = err.message || 'Falha no login com Google.';
+      $('login-error').classList.remove('hidden');
+    }
+  }
+
   async function checkAuthInfo() {
     try {
       const info = await fetch(`${API_BASE}/api/admin/auth/info`).then((r) => r.json());
-      if (info.defaultPasswordHint) {
+      const googleEnabled = Boolean(info.googleEnabled && info.googleClientId);
+      const passwordEnabled = info.passwordEnabled !== false;
+
+      if (googleEnabled) {
+        $('google-signin-section').classList.remove('hidden');
+        loadGoogleIdentityScript(info.googleClientId);
+      }
+
+      if (googleEnabled && passwordEnabled) {
+        $('login-divider').classList.remove('hidden');
+      }
+
+      if (!passwordEnabled) {
+        $('login-form').classList.add('hidden');
+      } else {
+        $('login-form').classList.remove('hidden');
+      }
+
+      if (info.defaultPasswordHint && passwordEnabled) {
         $('demo-password-text').textContent = info.defaultPasswordHint;
         $('demo-login-hint').classList.remove('hidden');
         $('fill-demo-pass-btn').onclick = () => {
@@ -148,7 +247,9 @@
   function showLoginScreen() {
     $('app-shell').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
-    $('admin-password').focus();
+    if (!$('login-form').classList.contains('hidden')) {
+      $('admin-password').focus();
+    }
   }
 
   function showAppShell() {
@@ -159,13 +260,18 @@
   function logout(notify = true) {
     state.token = '';
     localStorage.removeItem(TOKEN_KEY);
+    renderAdminUser(null);
+    if (window.google?.accounts?.id) {
+      window.google.accounts.id.disableAutoSelect();
+    }
     showLoginScreen();
     if (notify) showToast('Você saiu do painel.');
   }
 
   async function bootAuthenticated() {
     try {
-      await api('/api/admin/session');
+      const session = await api('/api/admin/session');
+      renderAdminUser(session.user);
       showAppShell();
       await loadAllData();
     } catch {
@@ -1211,6 +1317,7 @@
         });
         state.token = data.token;
         localStorage.setItem(TOKEN_KEY, data.token);
+        renderAdminUser(data.user);
         $('admin-password').value = '';
         showAppShell();
         await loadAllData();

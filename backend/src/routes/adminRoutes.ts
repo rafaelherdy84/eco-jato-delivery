@@ -12,6 +12,8 @@ import {
   createAdminSessionToken,
   requireAdminAuth,
   verifyAdminPassword,
+  verifyGoogleAdminCredential,
+  type AdminSessionPayload,
 } from '../utils/adminAuth.js';
 import { buildWasherActionLinks } from '../utils/actionLinks.js';
 import { getBelemNow, normalizeDateToISO } from '../utils/dateNormalizer.js';
@@ -27,6 +29,10 @@ import {
 
 const loginSchema = z.object({
   password: z.string().min(1, 'Informe a senha administrativa.'),
+});
+
+const googleLoginSchema = z.object({
+  credential: z.string().min(20, 'Credencial Google inválida.'),
 });
 
 const blockSchema = z.object({
@@ -106,13 +112,28 @@ export function createAdminRouter(): Router {
   // ===========================================================================
 
   router.get('/auth/info', (_req: Request, res: Response) => {
+    const googleEnabled = Boolean(env.admin.googleClientId && env.admin.allowedEmails.length > 0);
+    const passwordEnabled = Boolean(env.admin.allowPasswordLogin && env.admin.password);
     res.json({
       demoMode: env.demoMode,
-      defaultPasswordHint: env.demoMode && env.admin.password === 'ecojato2026' ? 'ecojato2026' : null,
+      googleEnabled,
+      googleClientId: googleEnabled ? env.admin.googleClientId : null,
+      passwordEnabled,
+      defaultPasswordHint:
+        env.demoMode && passwordEnabled && env.admin.password === 'ecojato2026'
+          ? 'ecojato2026'
+          : null,
     });
   });
 
   router.post('/login', (req: Request, res: Response) => {
+    if (!env.admin.allowPasswordLogin) {
+      res.status(403).json({
+        error: 'O login por senha está desativado. Utilize o botão "Entrar com Google".',
+      });
+      return;
+    }
+
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Informe a senha.' });
@@ -124,13 +145,50 @@ export function createAdminRouter(): Router {
       return;
     }
 
-    const session = createAdminSessionToken();
+    const session = createAdminSessionToken({ authMethod: 'password', name: 'Gestor' });
     res.json({
       ok: true,
       token: session.token,
       expiresAt: session.expiresAt,
+      user: session.user,
       integrations: getIntegrationsSnapshot(),
     });
+  });
+
+  router.post('/login/google', async (req: Request, res: Response) => {
+    const parsed = googleLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Credencial Google inválida.' });
+      return;
+    }
+
+    try {
+      const googleUser = await verifyGoogleAdminCredential(parsed.data.credential);
+      const session = createAdminSessionToken({
+        authMethod: 'google',
+        email: googleUser.email,
+        name: googleUser.name,
+        picture: googleUser.picture,
+      });
+
+      res.json({
+        ok: true,
+        token: session.token,
+        expiresAt: session.expiresAt,
+        user: session.user,
+        integrations: getIntegrationsSnapshot(),
+      });
+    } catch (error) {
+      const statusCode =
+        (error as { statusCode?: number })?.statusCode ||
+        (env.admin.googleClientId ? 401 : 503);
+      res.status(statusCode).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Falha ao validar sua conta Google.',
+      });
+    }
   });
 
   // All routes below require valid admin token
@@ -140,9 +198,18 @@ export function createAdminRouter(): Router {
   // Session & Executive Dashboard Overview
   // ===========================================================================
 
-  router.get('/session', (_req: Request, res: Response) => {
+  router.get('/session', (req: Request, res: Response) => {
+    const adminUser = (req as Request & { adminUser?: AdminSessionPayload }).adminUser;
     res.json({
       ok: true,
+      user: adminUser
+        ? {
+            email: adminUser.email,
+            name: adminUser.name,
+            picture: adminUser.picture,
+            authMethod: adminUser.authMethod,
+          }
+        : null,
       integrations: getIntegrationsSnapshot(),
     });
   });

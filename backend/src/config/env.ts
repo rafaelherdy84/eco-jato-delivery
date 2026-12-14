@@ -51,6 +51,15 @@ export const env = {
       process.env.ADMIN_SESSION_SECRET ||
       process.env.ACTION_LINK_SECRET ||
       'eco-jato-admin-session-secret-change-me',
+    googleClientId: (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim(),
+    allowedEmails: (process.env.ADMIN_ALLOWED_EMAILS || '')
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+    allowPasswordLogin: parseBool(
+      process.env.ADMIN_ALLOW_PASSWORD_LOGIN,
+      !(process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim()
+    ),
   },
 
   google: {
@@ -69,7 +78,7 @@ export const env = {
 
   gemini: {
     apiKey: process.env.GEMINI_API_KEY || '',
-    model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+    model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
     agentPersonaName: process.env.AGENT_PERSONA_NAME || 'Camila',
   },
 

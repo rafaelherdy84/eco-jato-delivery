@@ -27,9 +27,22 @@ test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lava
     const adminHtml = await adminHtmlRes.text();
     assert.match(adminHtml, /Painel Gestor — Eco Jato Delivery/);
 
-    // 2. Protected route rejects unauthenticated request
+    // 2. Protected route rejects unauthenticated request & auth/info exposes auth capabilities
     const unauthRes = await fetch(`${base}/api/admin/dashboard`);
     assert.equal(unauthRes.status, 401);
+
+    const authInfoRes = await fetch(`${base}/api/admin/auth/info`);
+    assert.equal(authInfoRes.status, 200);
+    const authInfo = (await authInfoRes.json()) as Record<string, any>;
+    assert.equal(typeof authInfo.googleEnabled, 'boolean');
+    assert.equal(typeof authInfo.passwordEnabled, 'boolean');
+
+    const badGoogleRes = await fetch(`${base}/api/admin/login/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential: 'invalid-short' }),
+    });
+    assert.equal(badGoogleRes.status, 400);
 
     // 3. Login with wrong password fails, default demo password succeeds
     const badLoginRes = await fetch(`${base}/api/admin/login`, {

@@ -22,6 +22,15 @@
         </div>
       </div>
 
+      <div id="google-signin-section" class="google-signin-section hidden">
+        <p class="google-signin-label">Acesso restrito para contas Google autorizadas</p>
+        <div id="google-signin-btn" class="google-signin-btn"></div>
+      </div>
+
+      <div id="login-divider" class="login-divider hidden">
+        <span>ou entre com senha</span>
+      </div>
+
       <form id="login-form" class="login-form">
         <div class="field">
           <label for="admin-password">Senha do Gestor</label>
@@ -39,12 +48,12 @@
           <button type="button" id="fill-demo-pass-btn" class="link-btn">Preencher</button>
         </div>
 
-        <div id="login-error" class="alert-error hidden"></div>
-
         <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block btn-lg">
           Entrar no Painel
         </button>
       </form>
+
+      <div id="login-error" class="alert-error hidden" style="margin-top: 12px;"></div>
 
       <div class="login-footer">
         <a href="/" class="muted-link">← Voltar para o site de agendamentos</a>
@@ -103,6 +112,13 @@
       </nav>
 
       <div class="sidebar-footer">
+        <div id="admin-user-pill" class="admin-user-pill hidden">
+          <img id="admin-user-avatar" class="admin-user-avatar hidden" alt="" />
+          <div class="admin-user-info">
+            <strong id="admin-user-name">Gestor</strong>
+            <small id="admin-user-email"></small>
+          </div>
+        </div>
         <a href="/" class="sidebar-link" target="_blank" rel="noopener">
           <span>🌐</span> Abrir Site Público
         </a>
