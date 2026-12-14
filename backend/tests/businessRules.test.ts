@@ -19,6 +19,10 @@ import {
   verifyActionToken,
 } from '../src/utils/actionLinks.js';
 import { CalendarService } from '../src/services/calendarService.js';
+import {
+  buildSalesSystemPrompt,
+  formatForWhatsApp,
+} from '../src/services/whatsappAgent.js';
 
 function makeConfirmedWash(
   index: number,
@@ -271,4 +275,40 @@ test('Links blindados <...> do Google Agenda e assinatura HMAC das ações do la
   assert.match(event.description, /Lavagem #13 de 50 - Salário Fixo/);
   assert.match(event.description, /<https?:\/\/.+\/api\/os\/EJ-261213-ABCD\/action\?status=em_deslocamento&token=/);
   assert.match(event.description, /<https?:\/\/.+\/api\/os\/EJ-261213-ABCD\/action\?status=concluido&token=/);
+});
+
+test('Agenda em tempo real no prompt do Agente IA (próximos dias livres + bloqueios + formatação WhatsApp)', async () => {
+  const refDate = new Date('2026-12-14T12:00:00.000Z'); // 09:00 Belém
+  const sheets = new SheetsService({
+    demoMode: true,
+    initialDemoData: {
+      agendamentos: [],
+      bloqueios: [
+        { Data: '2026-12-14', Periodo: 'DIA_TODO', Motivo: 'Bloqueio operacional' },
+        { Data: '2026-12-15', Periodo: 'DIA_TODO', Motivo: 'Bloqueio operacional' },
+        { Data: '2026-12-16', Periodo: 'DIA_TODO', Motivo: 'Bloqueio operacional' },
+      ],
+    },
+  });
+
+  const upcoming = await sheets.consultarProximosDiasDisponiveis(5, refDate);
+  assert.equal(upcoming.length, 5);
+  assert.equal(upcoming[0].availableSlots.length, 0); // 14/12
+  assert.equal(upcoming[1].availableSlots.length, 0); // 15/12
+  assert.equal(upcoming[2].availableSlots.length, 0); // 16/12
+  assert.ok(upcoming[3].availableSlots.includes('08:00')); // 17/12 livre!
+
+  const prompt = buildSalesSystemPrompt({
+    customerPhone: '5591984076853',
+    profileName: 'Rafael',
+    referenceDate: refDate,
+    upcomingAvailability: upcoming,
+  });
+
+  assert.match(prompt, /15\/12\/2026.*SEM VAGAS \/ INDISPONÍVEL/);
+  assert.match(prompt, /17\/12\/2026.*LIVRES → 08:00/);
+  assert.equal(
+    formatForWhatsApp('### Título\nUse **Lavagem com Cera** hoje!'),
+    'Título\nUse *Lavagem com Cera* hoje!'
+  );
 });

@@ -315,6 +315,28 @@ test('Suporte a subcaminho /ecojato (iavitrini.com.br/ecojato + Cloudflare Worke
     assert.equal(forwardedRes.status, 200);
     const forwardedHtml = await forwardedRes.text();
     assert.match(forwardedHtml, /window\.__ECOJATO_BASE__\s*=\s*"\/ecojato"/);
+
+    // 8. WhatsApp webhook ignores automated OTP / Instagram verification codes
+    const otpWebhookRes = await fetch(`${base}/ecojato/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          key: {
+            id: 'OTP-MSG-1',
+            fromMe: false,
+            remoteJid: '78971597271125@lid',
+            remoteJidAlt: '447710173736@s.whatsapp.net',
+          },
+          message: {
+            conversation: '71919 é seu código do Instagram. Não compartilhe.',
+          },
+        },
+      }),
+    });
+    assert.equal(otpWebhookRes.status, 200);
+    const otpBody = (await otpWebhookRes.json()) as Record<string, any>;
+    assert.equal(otpBody.ignored, true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

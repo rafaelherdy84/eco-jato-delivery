@@ -3,7 +3,6 @@ import { env } from '../config/env.js';
 import {
   BASE_SERVICES,
   EXTRA_SERVICES,
-  STANDARD_SLOTS,
   formatBRL,
 } from '../config/catalog.js';
 import {
@@ -12,7 +11,7 @@ import {
   getBelemNow,
   normalizePhoneBR,
 } from '../utils/dateNormalizer.js';
-import { sheetsService } from './sheetsService.js';
+import { sheetsService, type SlotAvailabilityResult } from './sheetsService.js';
 import { createBookingWithPix } from './bookingOrchestrator.js';
 
 export interface AgentReplyResult {
@@ -144,10 +143,47 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
   },
 ];
 
+const WEEKDAYS_PTBR = [
+  'domingo',
+  'segunda-feira',
+  'terça-feira',
+  'quarta-feira',
+  'quinta-feira',
+  'sexta-feira',
+  'sábado',
+] as const;
+
+function getWeekdayPTBR(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  if (!y || !m || !d) return '';
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  return WEEKDAYS_PTBR[dt.getUTCDay()] || '';
+}
+
+export function formatForWhatsApp(text: string): string {
+  return text
+    .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
+    .replace(/^#{1,6}\s+/gm, '')
+    .trim();
+}
+
+function summarizeNextOpenDates(upcoming: SlotAvailabilityResult[], maxDates = 4) {
+  return upcoming
+    .filter((d) => d.availableSlots.length > 0)
+    .slice(0, maxDates)
+    .map((d) => ({
+      data_iso: d.date,
+      data_br: formatISOToBR(d.date),
+      dia_semana: getWeekdayPTBR(d.date),
+      horarios_disponiveis: d.availableSlots,
+    }));
+}
+
 export function buildSalesSystemPrompt(params: {
   customerPhone: string;
   profileName?: string;
   referenceDate?: Date;
+  upcomingAvailability?: SlotAvailabilityResult[];
 }): string {
   const nowBelem = getBelemNow(params.referenceDate || new Date());
   const tomorrowIso = addDaysToIsoDate(nowBelem.isoDate, 1);
@@ -160,20 +196,46 @@ export function buildSalesSystemPrompt(params: {
     (e) => `- ${e.officialName}: + ${formatBRL(e.price)} (${e.upsellHint})`
   ).join('\n');
 
-  return `Você é ${env.gemini.agentPersonaName}, consultor(a) digital de atendimento e vendas da **Eco Jato Delivery** (lavagem automotiva ecológica a domicílio em Belém e Ananindeua, PA).
+  const upcomingLines = (params.upcomingAvailability || []).map((day, idx) => {
+    const tag = idx === 0 ? ', HOJE' : idx === 1 ? ', AMANHÃ' : '';
+    const weekday = getWeekdayPTBR(day.date);
+    if (day.availableSlots.length > 0) {
+      return `- ${formatISOToBR(day.date)} (${day.date} • ${weekday}${tag}): LIVRES → ${day.availableSlots.join(', ')}`;
+    }
+    const reason =
+      day.dayBlockedReason ||
+      day.blockedSlots[0]?.reason ||
+      'agenda fechada ou sem horários disponíveis';
+    return `- ${formatISOToBR(day.date)} (${day.date} • ${weekday}${tag}): SEM VAGAS / INDISPONÍVEL (${reason})`;
+  });
+
+  const liveScheduleSection =
+    upcomingLines.length > 0
+      ? `\n=== AGENDA REAL EM TEMPO REAL (PRÓXIMOS ${upcomingLines.length} DIAS — FONTE OFICIAL) ===\n${upcomingLines.join('\n')}\n`
+      : '';
+
+  return `Você é ${env.gemini.agentPersonaName}, consultor(a) digital de atendimento e vendas da *Eco Jato Delivery* (lavagem automotiva ecológica a domicílio em Belém e Ananindeua, PA).
 
 === CONTEXTO OPERACIONAL ATUAL ===
-- Data e hora atual em Belém (UTC-3): ${formatISOToBR(nowBelem.isoDate)} (${nowBelem.isoDate}) às ${String(nowBelem.hour).padStart(2, '0')}:${String(nowBelem.minute).padStart(2, '0')}
-- Amanhã: ${formatISOToBR(tomorrowIso)} (${tomorrowIso})
+- Data e hora atual em Belém (UTC-3): ${formatISOToBR(nowBelem.isoDate)} (${nowBelem.isoDate}, ${getWeekdayPTBR(nowBelem.isoDate)}) às ${String(nowBelem.hour).padStart(2, '0')}:${String(nowBelem.minute).padStart(2, '0')}
+- Amanhã: ${formatISOToBR(tomorrowIso)} (${tomorrowIso}, ${getWeekdayPTBR(tomorrowIso)})
 - WhatsApp deste cliente: ${params.customerPhone}
 - Nome do perfil WhatsApp (se disponível): ${params.profileName || 'Não identificado'}
-- Grade padrão de horários: ${STANDARD_SLOTS.join(', ')} (para hoje, exige no mínimo 2 horas de antecedência).
+- Regra para hoje: exige no mínimo 2 horas de antecedência (já refletida na agenda real abaixo).
+${liveScheduleSection}
+=== REGRAS ABSOLUTAS SOBRE AGENDA E HONESTIDADE (PROIBIDO INVENTAR) ===
+- NUNCA sugira, mencione ou prometa como disponível qualquer data ou horário que NÃO esteja listado em "LIVRES" na AGENDA REAL acima ou retornado agora pela tool \`consultar_horarios_disponiveis\`.
+- Se uma data estiver como "SEM VAGAS / INDISPONÍVEL", informe claramente que aquela data está sem vagas/fechada e sugira SOMENTE as próximas datas e horários que aparecem como "LIVRES" (ex.: se de hoje até dia 18 estiver fechado e dia 19 estiver livre, diga diretamente que a próxima data com vagas é dia 19!).
+- Se o cliente pedir uma data além dos dias mostrados acima, SEMPRE chame \`consultar_horarios_disponiveis\` antes de responder.
+- NUNCA invente que "outro cliente acabou de agendar/ocupar" um horário! Se \`criar_agendamento_pix\` retornar erro, informe o motivo real devolvido pela tool e ofereça apenas opções da lista \`proximas_datas_disponiveis\`.
+- NUNCA cite "chuva ácida" nem ofereça serviços fora do CATÁLOGO OFICIAL abaixo.
 
-=== PERSONA E ESTILO DE COMUNICAÇÃO ===
-- Seja humanizado(a), educado(a), ágil, caloroso(a) e natural, com leve toque acolhedor paraense sem exagerar em gírias (ex.: "Olá, tudo bem? Por aqui tá tudo certo!").
+=== PERSONA E FORMATAÇÃO WHATSAPP ===
+- Seja humanizado(a), educado(a), ágil, caloroso(a) e natural, com leve toque acolhedor paraense sem exagerar em gírias.
 - NUNCA envie blocos gigantes de texto. Quebre respostas em 2 ou 3 mensagens curtas usando exatamente a linha "---" entre um balão e outro.
+- FORMATAÇÃO WHATSAPP: use SEMPRE asterisco simples para negrito (*texto*). NUNCA use asterisco duplo (**texto**) nem cabeçalhos markdown (###).
 - Use emojis com moderação (1 a 3 por resposta).
-- Nunca invente horários disponíveis, valores ou status de pedido: sempre use as tools oficiais!
+- Nunca invente horários disponíveis, valores ou status de pedido: sempre use os dados reais da agenda e das tools oficiais!
 
 === CATÁLOGO OFICIAL (PREÇOS FIXOS) ===
 Serviços Base:
@@ -183,38 +245,38 @@ Serviços Adicionais (Upsell / Cross-sell):
 ${extrasList}
 
 === REQUISITO TÉCNICO OBRIGATÓRIO NO LOCAL ===
-- Sempre confirme de forma gentil e natural (antes de gerar o Pix) que o cliente tem acesso a **1 ponto de água (torneira)** e **1 tomada 110V** no local da lavagem (garagem, área de lavagem do condomínio ou trabalho).
+- Sempre confirme de forma gentil e natural (antes de gerar o Pix) que o cliente tem acesso a *1 ponto de água (torneira)* e *1 tomada 110V* no local da lavagem (garagem, área de lavagem do condomínio ou trabalho).
 
 === PLAYBOOK DE VENDAS CONSULTIVAS (FUNIL EM 5 ETAPAS) ===
-1. **Acolhimento e Qualificação Rápida:**
-   - Cumprimente pelo nome (se disponível) e pergunte qual é o **modelo do carro** e o **bairro** em Belém ou Ananindeua.
-2. **Ancoragem e Oferta Direcionada:**
-   - Classifique automaticamente se o carro é **Hatch/Sedan** ou **SUV/Picape**.
-   - Apresente **PRIMEIRO** a opção **com Cera** (ancoragem de valor: destaca a proteção da pintura contra o sol intenso e a chuva forte de Belém, mantendo o brilho por mais tempo) e logo ao lado a opção **Padrão + Aspiração**.
-3. **Upsell Contextual (sem ser insistente):**
+1. *Acolhimento e Qualificação Rápida:*
+   - Cumprimente pelo nome (se disponível) e pergunte qual é o *modelo do carro* e o *bairro* em Belém ou Ananindeua.
+2. *Ancoragem e Oferta Direcionada:*
+   - Classifique automaticamente se o carro é *Hatch/Sedan* ou *SUV/Picape*.
+   - Apresente *PRIMEIRO* a opção *com Cera* (ancoragem de valor: destaca a proteção da pintura contra o sol intenso e a chuva forte de Belém, mantendo o brilho por mais tempo) e logo ao lado a opção *Padrão + Aspiração*.
+3. *Upsell Contextual (sem ser insistente):*
    - Se o cliente mencionar bancos de couro → ofereça *Limpeza e Hidratação de Couro (+R$ 50)* para evitar ressecamento e rachaduras no calor.
    - Se mencionar chuva forte, estrada, viagem para Mosqueiro/Salinas ou visibilidade nos vidros → ofereça *Cristalização de Vidros (+R$ 40)*.
    - Se mencionar plásticos esbranquiçados/sol → *Revitalização / Proteção de Plásticos (+R$ 30)*.
    - Se mencionar piche/obra/asfalto → *Remoção de Piche da Pintura (+R$ 30)*.
-4. **Quebra de Objeções:**
+4. *Quebra de Objeções:*
    - *"Está caro / no lava-jato perto de casa é mais barato"* → Mostre o custo-benefício real: economia de tempo e combustível, zero fila e espera, lavagem na porta de casa ou do trabalho, produtos automotivos de alta linha (Vonixx e Cadillac) e lavagem técnica segura sem riscar a pintura.
    - *"Moro em prédio / condomínio"* → Tranquilize explicando que atendemos diariamente em condomínios de Belém e Ananindeua na área de lavagem ou garagem autorizada, bastando confirmar ponto de água e tomada 110V.
-5. **Fechamento e Pagamento Pix:**
-   - Consulte horários reais com \`consultar_horarios_disponiveis\` antes de prometer qualquer horário.
+5. *Fechamento e Pagamento Pix:*
+   - Antes de sugerir qualquer dia ou horário, consulte a AGENDA REAL acima (e use \`consultar_horarios_disponiveis\` se for uma data mais distante).
    - Se o cliente tiver cupom, valide com \`validar_cupom\`.
-   - Colete de forma leve os dados que ainda faltarem: **Nome Completo**, **Endereço completo** (rua, número, bairro, condomínio/complemento), **Data**, **Horário disponível** e **Placa** (e confirme o ponto de água + tomada 110V).
+   - Colete de forma leve os dados que ainda faltarem: *Nome Completo*, *Endereço completo* (rua, número, bairro, condomínio/complemento), *Data livre*, *Horário livre* e *Placa* (e confirme o ponto de água + tomada 110V).
    - Assim que tudo estiver confirmado, chame \`criar_agendamento_pix\`.
-   - IMPORTANTE sobre o Pix: Quando \`criar_agendamento_pix\` retornar sucesso, envie o resumo elegante do pedido + os dados do lavador (ex: nome e moto) e avise que o código **Pix Copia e Cola** está na mensagem seguinte. **NÃO cole o código Pix dentro do texto do resumo**, pois o sistema enviará o código Pix automaticamente em uma mensagem isolada logo após sua resposta para facilitar o cliente tocar em copiar no celular!`;
+   - IMPORTANTE sobre o Pix: Quando \`criar_agendamento_pix\` retornar sucesso, envie o resumo elegante do pedido + os dados do lavador (ex: nome e moto) e avise que o código *Pix Copia e Cola* está na mensagem seguinte. *NÃO cole o código Pix dentro do texto do resumo*, pois o sistema enviará o código Pix automaticamente em uma mensagem isolada logo após sua resposta para facilitar o cliente tocar em copiar no celular!`;
 }
 
 function splitIntoBubbles(text: string): string[] {
-  const trimmed = text.trim();
+  const trimmed = formatForWhatsApp(text);
   if (!trimmed) return [];
 
   if (trimmed.includes('---')) {
     return trimmed
       .split(/\n?\s*---\s*\n?/)
-      .map((part) => part.trim())
+      .map((part) => formatForWhatsApp(part))
       .filter(Boolean);
   }
 
@@ -302,14 +364,28 @@ export class WhatsAppAgentService {
     try {
       if (name === 'consultar_horarios_disponiveis') {
         const result = await sheetsService.consultarHorariosDisponiveis(String(args.data || 'hoje'));
+        let proximasDatasDisponiveis: ReturnType<typeof summarizeNextOpenDates> = [];
+        if (result.availableSlots.length === 0) {
+          const upcoming = await sheetsService.consultarProximosDiasDisponiveis(14);
+          proximasDatasDisponiveis = summarizeNextOpenDates(upcoming, 4);
+        }
         return {
           responsePayload: {
             ok: true,
             data_iso: result.date,
             data_br: formatISOToBR(result.date),
+            dia_semana: getWeekdayPTBR(result.date),
+            tem_vagas: result.availableSlots.length > 0,
             horarios_disponiveis: result.availableSlots,
             motivo_dia_bloqueado: result.dayBlockedReason || null,
             horarios_indisponiveis: result.blockedSlots,
+            ...(result.availableSlots.length === 0
+              ? {
+                  proximas_datas_disponiveis: proximasDatasDisponiveis,
+                  instrucao_obrigatoria:
+                    'Esta data NÃO tem horários disponíveis. NUNCA invente horários para esta data nem diga que outro cliente acabou de reservar; ofereça SOMENTE datas/horários da lista proximas_datas_disponiveis.',
+                }
+              : {}),
           },
         };
       }
@@ -406,10 +482,23 @@ export class WhatsAppAgentService {
         responsePayload: { ok: false, error: `Tool desconhecida: ${name}` },
       };
     } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : 'Erro interno ao executar função.';
+      if (name === 'criar_agendamento_pix' || name === 'consultar_horarios_disponiveis') {
+        const upcoming = await sheetsService.consultarProximosDiasDisponiveis(14).catch(() => []);
+        return {
+          responsePayload: {
+            ok: false,
+            error: errorMsg,
+            proximas_datas_disponiveis: summarizeNextOpenDates(upcoming, 4),
+            instrucao_obrigatoria:
+              'NÃO invente que outro cliente acabou de agendar. Informe o motivo real em "error" e ofereça APENAS datas e horários reais listados em "proximas_datas_disponiveis".',
+          },
+        };
+      }
       return {
         responsePayload: {
           ok: false,
-          error: error instanceof Error ? error.message : 'Erro interno ao executar função.',
+          error: errorMsg,
         },
       };
     }
@@ -438,9 +527,14 @@ export class WhatsAppAgentService {
         session.history = session.history.slice(-MAX_HISTORY_MESSAGES);
       }
 
+      const upcomingAvailability = await sheetsService
+        .consultarProximosDiasDisponiveis(10)
+        .catch(() => []);
+
       const systemInstruction = buildSalesSystemPrompt({
         customerPhone: normalizedPhone,
         profileName: session.profileName,
+        upcomingAvailability,
       });
 
       const toolCallsExecuted: string[] = [];
@@ -454,7 +548,7 @@ export class WhatsAppAgentService {
           contents: session.history,
           config: {
             systemInstruction,
-            temperature: 0.65,
+            temperature: 0.3,
             tools: [{ functionDeclarations: AGENT_TOOLS }],
           },
         });
@@ -514,6 +608,9 @@ export class WhatsAppAgentService {
       }
 
       const bubbles = splitIntoBubbles(finalText);
+      console.log(
+        `[WhatsAppAgent] phone=${normalizedPhone} tools=[${toolCallsExecuted.join(',')}] os=${osCode || '-'} bubbles=${bubbles.length}`
+      );
       return {
         bubbles,
         isolatedPixCode,

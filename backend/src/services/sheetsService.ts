@@ -19,6 +19,7 @@ import {
   type TimeSlot,
 } from '../config/catalog.js';
 import {
+  addDaysToIsoDate,
   getBelemNow,
   getMonthKey,
   isSlotAllowedByLeadTime,
@@ -602,11 +603,14 @@ export class SheetsService {
   // Availability & Bloqueios + Trava 2h de Antecedência (UTC-3 Belém)
   // ===========================================================================
 
-  public async consultarHorariosDisponiveis(
-    dateInput: string,
-    referenceDate: Date = new Date()
-  ): Promise<SlotAvailabilityResult> {
-    const isoDate = normalizeDateToISO(dateInput, referenceDate);
+  private computeAvailabilityForDate(params: {
+    isoDate: string;
+    referenceDate: Date;
+    bloqueios: BloqueioRecord[];
+    agendamentos: AgendamentoRecord[];
+    activeWashers: LavadorRecord[];
+  }): SlotAvailabilityResult {
+    const { isoDate, referenceDate, bloqueios, agendamentos, activeWashers } = params;
     const nowBelem = getBelemNow(referenceDate);
 
     if (isoDate < nowBelem.isoDate) {
@@ -620,12 +624,6 @@ export class SheetsService {
         dayBlockedReason: 'Não é possível agendar para datas passadas.',
       };
     }
-
-    const [bloqueios, agendamentos, activeWashers] = await Promise.all([
-      this.listBloqueios(),
-      this.listAgendamentos(),
-      this.getActiveLavadores(),
-    ]);
 
     const dayBlocks = bloqueios.filter((b) => b.Data === isoDate);
     const fullDayBlock = dayBlocks.find((b) => b.Periodo === 'DIA_TODO');
@@ -706,6 +704,72 @@ export class SheetsService {
       availableSlots,
       blockedSlots,
     };
+  }
+
+  public async consultarHorariosDisponiveis(
+    dateInput: string,
+    referenceDate: Date = new Date()
+  ): Promise<SlotAvailabilityResult> {
+    const isoDate = normalizeDateToISO(dateInput, referenceDate);
+    const nowBelem = getBelemNow(referenceDate);
+
+    if (isoDate < nowBelem.isoDate) {
+      return {
+        date: isoDate,
+        availableSlots: [],
+        blockedSlots: STANDARD_SLOTS.map((slot) => ({
+          slot,
+          reason: 'Data anterior ao dia atual',
+        })),
+        dayBlockedReason: 'Não é possível agendar para datas passadas.',
+      };
+    }
+
+    const [bloqueios, agendamentos, activeWashers] = await Promise.all([
+      this.listBloqueios(),
+      this.listAgendamentos(),
+      this.getActiveLavadores(),
+    ]);
+
+    return this.computeAvailabilityForDate({
+      isoDate,
+      referenceDate,
+      bloqueios,
+      agendamentos,
+      activeWashers,
+    });
+  }
+
+  /**
+   * Consulta a disponibilidade real dos próximos N dias em uma única leitura do banco/Sheets.
+   */
+  public async consultarProximosDiasDisponiveis(
+    daysCount = 10,
+    referenceDate: Date = new Date()
+  ): Promise<SlotAvailabilityResult[]> {
+    const nowBelem = getBelemNow(referenceDate);
+    const totalDays = Math.max(1, Math.min(30, daysCount));
+
+    const [bloqueios, agendamentos, activeWashers] = await Promise.all([
+      this.listBloqueios(),
+      this.listAgendamentos(),
+      this.getActiveLavadores(),
+    ]);
+
+    const results: SlotAvailabilityResult[] = [];
+    for (let i = 0; i < totalDays; i += 1) {
+      const isoDate = addDaysToIsoDate(nowBelem.isoDate, i);
+      results.push(
+        this.computeAvailabilityForDate({
+          isoDate,
+          referenceDate,
+          bloqueios,
+          agendamentos,
+          activeWashers,
+        })
+      );
+    }
+    return results;
   }
 
   // ===========================================================================

@@ -91,6 +91,18 @@ function renderWasherActionHtml(params: {
 </html>`;
 }
 
+function isAutomatedVerificationMessage(text: string): boolean {
+  const norm = text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return (
+    /\b(codigo de verificacao|codigo do instagram|codigo do facebook|codigo de seguranca|verification code|security code|one-time password|nao compartilhe|do not share)\b/.test(
+      norm
+    ) || /^\d{4,8}\s+(e|is)\s+(seu|your)\s+(codigo|code)\b/.test(norm)
+  );
+}
+
 /**
  * Extracts phone, text, profileName, messageId from Evolution API v2 or Z-API webhook payloads.
  */
@@ -106,22 +118,35 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
     const key = body.data.key;
     if (key.fromMe) return { ignore: true };
     const remoteJid = String(key.remoteJid || '');
-    if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') {
+    const remoteJidAlt = String(key.remoteJidAlt || '');
+    if (
+      !remoteJid ||
+      remoteJid.endsWith('@g.us') ||
+      remoteJid.endsWith('@newsletter') ||
+      remoteJid === 'status@broadcast'
+    ) {
       return { ignore: true };
     }
     const msg = body.data.message || {};
-    const text =
+    const text = String(
       msg.conversation ||
-      msg.extendedTextMessage?.text ||
-      msg.imageMessage?.caption ||
-      msg.buttonsResponseMessage?.selectedDisplayText ||
-      '';
-    if (!String(text).trim()) return { ignore: true };
+        msg.extendedTextMessage?.text ||
+        msg.imageMessage?.caption ||
+        msg.buttonsResponseMessage?.selectedDisplayText ||
+        ''
+    ).trim();
+    if (!text || isAutomatedVerificationMessage(text)) return { ignore: true };
+
+    // Prefer real phone JID (@s.whatsapp.net) when WhatsApp delivers a @lid identifier
+    const preferredJid =
+      remoteJid.endsWith('@lid') && remoteJidAlt.endsWith('@s.whatsapp.net')
+        ? remoteJidAlt
+        : remoteJid;
 
     return {
       ignore: false,
-      phone: remoteJid.replace(/@.*$/, ''),
-      text: String(text).trim(),
+      phone: preferredJid.replace(/@.*$/, ''),
+      text,
       profileName: body.data.pushName ? String(body.data.pushName) : undefined,
       messageId: String(key.id || ''),
     };
@@ -130,13 +155,13 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
   // Format 2: Z-API (ReceivedCallback)
   if (body?.phone && (body?.text?.message || typeof body?.message === 'string')) {
     if (body.fromMe || body.isGroup) return { ignore: true };
-    const text = body.text?.message || body.message || '';
-    if (!String(text).trim()) return { ignore: true };
+    const text = String(body.text?.message || body.message || '').trim();
+    if (!text || isAutomatedVerificationMessage(text)) return { ignore: true };
 
     return {
       ignore: false,
       phone: String(body.phone),
-      text: String(text).trim(),
+      text,
       profileName: body.senderName ? String(body.senderName) : undefined,
       messageId: String(body.messageId || body.zaapId || ''),
     };
