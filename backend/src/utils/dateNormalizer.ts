@@ -268,3 +268,24 @@ export function normalizePhoneBR(raw: string): string {
   }
   return digits;
 }
+
+/**
+ * Canonical key for Brazilian phone comparison that tolerates the optional 9th digit
+ * (e.g. WhatsApp JID 559184076853 vs user input 5591984076853 -> both map to "5591:84076853").
+ */
+export function getPhoneMatchKeyBR(raw: string): string {
+  const norm = normalizePhoneBR(raw);
+  if (!norm) return '';
+  if (norm.startsWith('55') && (norm.length === 12 || norm.length === 13)) {
+    const ddd = norm.slice(2, 4);
+    const last8 = norm.slice(-8);
+    return `55${ddd}:${last8}`;
+  }
+  return norm;
+}
+
+export function phonesMatchBR(a: string, b: string): boolean {
+  const keyA = getPhoneMatchKeyBR(a);
+  const keyB = getPhoneMatchKeyBR(b);
+  return Boolean(keyA && keyB && keyA === keyB);
+}

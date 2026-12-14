@@ -5,6 +5,7 @@ import {
   isSlotAllowedByLeadTime,
   normalizeDateToISO,
   normalizePhoneBR,
+  phonesMatchBR,
 } from '../src/utils/dateNormalizer.js';
 import {
   resolveBaseService,
@@ -311,4 +312,26 @@ test('Agenda em tempo real no prompt do Agente IA (próximos dias livres + bloqu
     formatForWhatsApp('### Título\nUse **Lavagem com Cera** hoje!'),
     'Título\nUse *Lavagem com Cera* hoje!'
   );
+
+  // Matching brasileiro tolerante ao 9º dígito + perfil recorrente no prompt
+  assert.equal(phonesMatchBR('559184076853', '(91) 98407-6853'), true);
+  assert.equal(phonesMatchBR('559184076853', '5591999990000'), false);
+
+  const recurringPrompt = buildSalesSystemPrompt({
+    customerPhone: '559184076853',
+    referenceDate: refDate,
+    upcomingAvailability: upcoming,
+    customerProfile: {
+      clienteWhats: '5591984076853',
+      clienteNome: 'Rafael Herdy',
+      endereco: 'Cidade Nova 4, WE 34, nº 51 - Ananindeua',
+      veiculos: [{ veiculo: 'Hyundai Creta Prata', placa: 'QVA-4B12' }],
+      ultimoServico: 'Lavagem Padrão + Aspiração + Cera – SUV / Picape',
+      totalAgendamentos: 2,
+      lavagensConfirmadas: 2,
+    },
+  });
+  assert.match(recurringPrompt, /CLIENTE RECORRENTE IDENTIFICADO/);
+  assert.match(recurringPrompt, /Hyundai Creta Prata/);
+  assert.match(recurringPrompt, /Cidade Nova 4/);
 });

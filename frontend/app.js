@@ -1,5 +1,6 @@
 (() => {
   const API_BASE = String(window.__ECOJATO_BASE__ || '').replace(/\/+$/, '');
+  const PROFILE_STORAGE_KEY = 'ecojato_customer_profile_v1';
 
   const state = {
     demoMode: false,
@@ -16,6 +17,8 @@
     appliedCoupon: null,
     activeOsCode: '',
     pollTimer: null,
+    savedProfile: null,
+    lookupPhone: '',
     chatPhone: `55919${Math.floor(80000000 + Math.random() * 19999999)}`,
   };
 
@@ -40,6 +43,24 @@
     veiculo: document.getElementById('veiculo'),
     placa: document.getElementById('placa'),
     confirmUtilities: document.getElementById('confirm-utilities'),
+    returningBanner: document.getElementById('returning-customer-banner'),
+    returningGreeting: document.getElementById('returning-greeting'),
+    returningSubtitle: document.getElementById('returning-subtitle'),
+    clearSavedProfileBtn: document.getElementById('clear-saved-profile-btn'),
+    savedVehiclesWrap: document.getElementById('saved-vehicles-wrap'),
+    savedVehiclesList: document.getElementById('saved-vehicles-list'),
+    customerLookupBox: document.getElementById('customer-lookup-box'),
+    toggleLookupBtn: document.getElementById('toggle-lookup-btn'),
+    lookupPanel: document.getElementById('lookup-panel'),
+    lookupPhoneStep: document.getElementById('lookup-phone-step'),
+    lookupPhoneInput: document.getElementById('lookup-phone-input'),
+    lookupRequestBtn: document.getElementById('lookup-request-btn'),
+    lookupCodeStep: document.getElementById('lookup-code-step'),
+    lookupCodePrompt: document.getElementById('lookup-code-prompt'),
+    lookupCodeInput: document.getElementById('lookup-code-input'),
+    lookupVerifyBtn: document.getElementById('lookup-verify-btn'),
+    lookupResendBtn: document.getElementById('lookup-resend-btn'),
+    lookupFeedback: document.getElementById('lookup-feedback'),
     couponInput: document.getElementById('coupon-input'),
     applyCouponBtn: document.getElementById('apply-coupon-btn'),
     couponFeedback: document.getElementById('coupon-feedback'),
@@ -491,6 +512,14 @@
         throw new Error(data.error || 'Não foi possível criar o agendamento.');
       }
 
+      saveProfileToStorage({
+        clienteNome: payload.clienteNome,
+        clienteWhats: payload.clienteWhats,
+        endereco: payload.endereco,
+        veiculo: payload.veiculo,
+        placa: payload.placa,
+      });
+
       openPixScreen(data);
     } catch (err) {
       showFormError(err.message);
@@ -728,6 +757,297 @@
   els.chatForm.addEventListener('submit', handleChatSend);
 
   // =========================================================================
+  // Returning Customer Autofill (localStorage + Magic Link + 4-digit OTP)
+  // =========================================================================
+
+  function escapeHtml(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatPhoneDisplay(raw) {
+    let digits = String(raw || '').replace(/\D/g, '');
+    if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+      digits = digits.slice(2);
+    }
+    if (digits.length === 11) {
+      return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+    }
+    if (digits.length === 10) {
+      return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+    }
+    return raw || '';
+  }
+
+  function loadProfileFromStorage() {
+    try {
+      const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.clienteNome) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveProfileToStorage(incoming) {
+    const prev = loadProfileFromStorage();
+    const vehicles = [];
+    const seen = new Set();
+
+    const pushVehicle = (v) => {
+      if (!v || (!v.veiculo && !v.placa)) return;
+      const placa = String(v.placa || '').trim().toUpperCase();
+      const veiculo = String(v.veiculo || '').trim();
+      const key = placa.replace(/[^A-Z0-9]/g, '') || veiculo.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      vehicles.push({ veiculo, placa });
+    };
+
+    if (Array.isArray(incoming.veiculos)) {
+      incoming.veiculos.forEach(pushVehicle);
+    }
+    if (incoming.veiculo || incoming.placa) {
+      pushVehicle({ veiculo: incoming.veiculo, placa: incoming.placa });
+    }
+    if (prev && Array.isArray(prev.veiculos)) {
+      prev.veiculos.forEach(pushVehicle);
+    }
+
+    const merged = {
+      clienteNome: incoming.clienteNome || prev?.clienteNome || '',
+      clienteWhats: formatPhoneDisplay(incoming.clienteWhats || prev?.clienteWhats || ''),
+      endereco: incoming.endereco || prev?.endereco || '',
+      veiculos: vehicles.slice(0, 5),
+      updatedAt: new Date().toISOString(),
+    };
+
+    state.savedProfile = merged;
+    try {
+      localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(merged));
+    } catch {
+      // ignore storage quota errors
+    }
+    return merged;
+  }
+
+  function renderSavedVehicles(profile) {
+    const vehicles = Array.isArray(profile?.veiculos) ? profile.veiculos : [];
+    if (vehicles.length === 0) {
+      els.savedVehiclesWrap.classList.add('hidden');
+      return;
+    }
+
+    const currentPlate = els.placa.value.trim().toUpperCase();
+    els.savedVehiclesList.innerHTML =
+      vehicles
+        .map((v, idx) => {
+          const isSelected = currentPlate
+            ? v.placa.toUpperCase() === currentPlate
+            : idx === 0;
+          return `<button type="button" class="vehicle-chip ${isSelected ? 'active' : ''}" data-vehicle-idx="${idx}">
+            🚗 ${escapeHtml(v.veiculo)}${v.placa ? ` (${escapeHtml(v.placa)})` : ''}
+          </button>`;
+        })
+        .join('') +
+      `<button type="button" class="vehicle-chip" data-vehicle-new="1">+ Outro carro</button>`;
+
+    els.savedVehiclesWrap.classList.remove('hidden');
+  }
+
+  function applyCustomerProfile(profile, sourceLabel = 'salvos neste aparelho') {
+    if (!profile || !profile.clienteNome) return;
+    const saved = saveProfileToStorage(profile);
+
+    els.clienteNome.value = saved.clienteNome;
+    els.clienteWhats.value = saved.clienteWhats;
+    els.endereco.value = saved.endereco;
+
+    if (saved.veiculos.length > 0) {
+      els.veiculo.value = saved.veiculos[0].veiculo || '';
+      els.placa.value = saved.veiculos[0].placa || '';
+    }
+
+    const firstName = saved.clienteNome.split(/\s+/)[0] || 'cliente';
+    els.returningGreeting.textContent = `👋 Bem-vindo de volta, ${firstName}!`;
+    els.returningSubtitle.textContent = `Preenchemos seus dados ${sourceLabel}. Confira ou altere o que precisar.`;
+    els.returningBanner.classList.remove('hidden');
+    els.customerLookupBox.classList.add('hidden');
+    renderSavedVehicles(saved);
+  }
+
+  function clearSavedCustomerProfile() {
+    state.savedProfile = null;
+    try {
+      localStorage.removeItem(PROFILE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    els.clienteNome.value = '';
+    els.clienteWhats.value = '';
+    els.endereco.value = '';
+    els.veiculo.value = '';
+    els.placa.value = '';
+    els.returningBanner.classList.add('hidden');
+    els.customerLookupBox.classList.remove('hidden');
+    els.lookupPanel.classList.add('hidden');
+    els.lookupFeedback.classList.add('hidden');
+    els.clienteNome.focus();
+  }
+
+  function showLookupFeedback(msg, isError = false) {
+    els.lookupFeedback.textContent = msg;
+    els.lookupFeedback.className = `feedback-msg ${isError ? 'error' : 'success'}`;
+    els.lookupFeedback.classList.remove('hidden');
+  }
+
+  async function handleLookupRequestCode() {
+    const phone = els.lookupPhoneInput.value.trim();
+    if (phone.replace(/\D/g, '').length < 8) {
+      showLookupFeedback('Digite seu WhatsApp completo com DDD (ex: 91 99999-9999).', true);
+      return;
+    }
+
+    els.lookupRequestBtn.disabled = true;
+    els.lookupRequestBtn.textContent = 'Enviando...';
+    els.lookupFeedback.classList.add('hidden');
+
+    try {
+      const res = await fetch(`${API_BASE}/api/customers/request-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível enviar o código.');
+      }
+
+      state.lookupPhone = phone;
+      els.lookupPhoneStep.classList.add('hidden');
+      els.lookupCodeStep.classList.remove('hidden');
+      els.lookupCodePrompt.textContent = data.demoCode
+        ? `Olá, ${data.maskedName}! (Modo Demo) Código gerado: ${data.demoCode}`
+        : `Olá, ${data.maskedName}! Enviamos um código de 4 dígitos no seu WhatsApp.`;
+      els.lookupCodeInput.value = '';
+      els.lookupCodeInput.focus();
+    } catch (err) {
+      showLookupFeedback(err.message, true);
+    } finally {
+      els.lookupRequestBtn.disabled = false;
+      els.lookupRequestBtn.textContent = 'Enviar código';
+    }
+  }
+
+  async function handleLookupVerifyCode() {
+    const code = els.lookupCodeInput.value.replace(/\D/g, '').trim();
+    if (code.length !== 4) {
+      showLookupFeedback('Digite os 4 dígitos do código recebido no WhatsApp.', true);
+      return;
+    }
+
+    els.lookupVerifyBtn.disabled = true;
+    els.lookupVerifyBtn.textContent = 'Verificando...';
+    els.lookupFeedback.classList.add('hidden');
+
+    try {
+      const res = await fetch(`${API_BASE}/api/customers/verify-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: state.lookupPhone, code }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.profile) {
+        throw new Error(data.error || 'Código inválido.');
+      }
+
+      applyCustomerProfile(data.profile, 'recuperados pelo seu WhatsApp');
+      els.lookupCodeStep.classList.add('hidden');
+      els.lookupPhoneStep.classList.remove('hidden');
+    } catch (err) {
+      showLookupFeedback(err.message, true);
+    } finally {
+      els.lookupVerifyBtn.disabled = false;
+      els.lookupVerifyBtn.textContent = 'Confirmar código';
+    }
+  }
+
+  async function tryRestoreCustomerProfile() {
+    const params = new URLSearchParams(window.location.search);
+    const magicToken = params.get('c');
+    if (magicToken) {
+      try {
+        const res = await fetch(`${API_BASE}/api/customers/magic?c=${encodeURIComponent(magicToken)}`);
+        const data = await res.json();
+        if (res.ok && data.profile) {
+          applyCustomerProfile(data.profile, 'carregados pelo seu link exclusivo');
+          const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+          window.history.replaceState({}, '', cleanUrl);
+          return;
+        }
+      } catch {
+        // Fallback to localStorage below
+      }
+    }
+
+    const stored = loadProfileFromStorage();
+    if (stored) {
+      applyCustomerProfile(stored, 'salvos neste aparelho');
+    }
+  }
+
+  els.clearSavedProfileBtn.addEventListener('click', clearSavedCustomerProfile);
+  els.savedVehiclesList.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.vehicleNew === '1') {
+      els.veiculo.value = '';
+      els.placa.value = '';
+      els.veiculo.focus();
+      els.savedVehiclesList.querySelectorAll('.vehicle-chip').forEach((c) => c.classList.remove('active'));
+      btn.classList.add('active');
+      return;
+    }
+    const idx = Number(btn.dataset.vehicleIdx);
+    const vehicle = state.savedProfile?.veiculos?.[idx];
+    if (vehicle) {
+      els.veiculo.value = vehicle.veiculo || '';
+      els.placa.value = vehicle.placa || '';
+      renderSavedVehicles(state.savedProfile);
+    }
+  });
+
+  els.toggleLookupBtn.addEventListener('click', () => {
+    els.lookupPanel.classList.toggle('hidden');
+    if (!els.lookupPanel.classList.contains('hidden')) {
+      if (els.clienteWhats.value.trim() && !els.lookupPhoneInput.value.trim()) {
+        els.lookupPhoneInput.value = els.clienteWhats.value.trim();
+      }
+      els.lookupPhoneInput.focus();
+    }
+  });
+  els.lookupRequestBtn.addEventListener('click', handleLookupRequestCode);
+  els.lookupVerifyBtn.addEventListener('click', handleLookupVerifyCode);
+  els.lookupResendBtn.addEventListener('click', () => {
+    els.lookupCodeStep.classList.add('hidden');
+    els.lookupPhoneStep.classList.remove('hidden');
+    els.lookupFeedback.classList.add('hidden');
+    els.lookupPhoneInput.focus();
+  });
+  els.lookupCodeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleLookupVerifyCode();
+    }
+  });
+
+  // =========================================================================
   // Bootstrap
   // =========================================================================
 
@@ -760,13 +1080,15 @@
       els.serviceDateInput.min = state.todayBelem;
       renderBaseServices();
       renderExtras();
-      await selectDate(state.todayBelem);
 
-      // If today has no slots left (e.g. evening / 2h rule), auto-select tomorrow for smooth UX
-      if (state.availability && state.availability.availableSlots.length === 0) {
-        await selectDate(addDaysIso(state.todayBelem, 1));
+      // Auto-select the first available date within the next 7 days
+      await selectDate(state.todayBelem);
+      for (let offset = 1; offset <= 7; offset += 1) {
+        if (state.availability && state.availability.availableSlots.length > 0) break;
+        await selectDate(addDaysIso(state.todayBelem, offset));
       }
 
+      await tryRestoreCustomerProfile();
       renderSummary();
     } catch (err) {
       els.baseServicesList.innerHTML =

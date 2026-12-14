@@ -1174,8 +1174,11 @@
     $('customers-tbody').innerHTML = filtered
       .map((c) => {
         const digits = String(c.clienteWhats || '').replace(/\D/g, '');
+        const linkPart = c.magicLink
+          ? `\n\n⚡ Se quiser já reservar pelo site com seus dados preenchidos em 1 clique:\n${c.magicLink}`
+          : '';
         const msg = encodeURIComponent(
-          `Olá ${c.clienteNome}! Tudo bem? Aqui é da Eco Jato Delivery 💧 Passando pra ver se já está na hora de dar aquele trato no seu ${c.veiculos[0] || 'carro'} aí no conforto de casa!`
+          `Olá ${c.clienteNome}! Tudo bem? Aqui é da Eco Jato Delivery 💧 Passando pra ver se já está na hora de dar aquele trato no seu ${c.veiculos[0] || 'carro'} aí no conforto de casa!${linkPart}`
         );
         const waUrl = digits ? `https://wa.me/${digits}?text=${msg}` : '';
 

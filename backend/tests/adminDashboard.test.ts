@@ -232,7 +232,7 @@ test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lava
     assert.equal(expireData.expiredCount, 1);
     assert.ok(expireData.expiredOsCodes.includes(b2.osCode));
 
-    // 9. Dashboard analytics & CRM reflects Lucas Ferreira's confirmed wash (110 + 40 = 150)
+    // 9. Dashboard analytics & CRM reflects Lucas Ferreira's confirmed wash (110 + 40 = 150) + Magic Link & 4-digit OTP autofill
     const dashRes = await fetch(`${base}/api/admin/dashboard?month=2026-12`, {
       headers: authHeaders,
     });
@@ -241,11 +241,48 @@ test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lava
     assert.equal(dash.analytics.kpis.faturamentoConfirmadoMes, 150);
     assert.equal(dash.analytics.kpis.confirmadosMes, 1);
     assert.equal(dash.analytics.kpis.lavadoresAtivos, 2);
-    assert.ok(
-      dash.analytics.customers.some(
-        (c: Record<string, any>) => c.clienteNome === 'Lucas Ferreira' && c.totalGasto === 150
-      )
+    const lucasCrm = dash.analytics.customers.find(
+      (c: Record<string, any>) => c.clienteNome === 'Lucas Ferreira' && c.totalGasto === 150
     );
+    assert.ok(lucasCrm);
+    assert.ok(lucasCrm.magicLink && lucasCrm.magicLink.includes('?c='));
+
+    // 10. Customer Magic Link lookup returns Lucas Ferreira's saved profile
+    const magicToken = new URL(lucasCrm.magicLink).searchParams.get('c') || '';
+    const magicRes = await fetch(`${base}/api/customers/magic?c=${encodeURIComponent(magicToken)}`);
+    assert.equal(magicRes.status, 200);
+    const magicData = (await magicRes.json()) as Record<string, any>;
+    assert.equal(magicData.profile.clienteNome, 'Lucas Ferreira');
+    assert.equal(magicData.profile.veiculos[0].placa, 'QVA-1A11');
+
+    // 11. 4-digit WhatsApp OTP flow (tolerates missing 9th digit in BR phone!)
+    const otpReqRes = await fetch(`${base}/api/customers/request-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '9181112222' }), // without 9th digit -> still matches (91) 98111-2222!
+    });
+    assert.equal(otpReqRes.status, 200);
+    const otpReq = (await otpReqRes.json()) as Record<string, any>;
+    assert.ok(otpReq.demoCode && otpReq.demoCode.length === 4);
+
+    // Wrong code fails
+    const badOtpRes = await fetch(`${base}/api/customers/verify-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '(91) 98111-2222', code: '0000' }),
+    });
+    assert.equal(badOtpRes.status, 401);
+
+    // Correct code succeeds and returns profile
+    const goodOtpRes = await fetch(`${base}/api/customers/verify-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '(91) 98111-2222', code: otpReq.demoCode }),
+    });
+    assert.equal(goodOtpRes.status, 200);
+    const goodOtp = (await goodOtpRes.json()) as Record<string, any>;
+    assert.equal(goodOtp.profile.clienteNome, 'Lucas Ferreira');
+    assert.equal(goodOtp.profile.endereco, 'Av. Gentil Bittencourt, 500 - Batista Campos, Belém');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     sheetsService.setDemoDbPath(prevDbPath);

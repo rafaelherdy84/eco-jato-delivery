@@ -22,11 +22,14 @@ import {
   addDaysToIsoDate,
   getBelemNow,
   getMonthKey,
+  getPhoneMatchKeyBR,
   isSlotAllowedByLeadTime,
   normalizeDateToISO,
   normalizePhoneBR,
   normalizeSlot,
+  phonesMatchBR,
 } from '../utils/dateNormalizer.js';
+import { buildCustomerMagicLink } from '../utils/customerAuth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -108,6 +111,22 @@ export interface DashboardWasherProgress {
   statusLabel: string;
 }
 
+export interface CustomerVehicle {
+  veiculo: string;
+  placa: string;
+}
+
+export interface CustomerProfile {
+  clienteWhats: string;
+  clienteNome: string;
+  endereco: string;
+  veiculos: CustomerVehicle[];
+  ultimoServico?: string;
+  ultimaLavagem?: string;
+  totalAgendamentos: number;
+  lavagensConfirmadas: number;
+}
+
 export interface DashboardCustomerCRM {
   clienteWhats: string;
   clienteNome: string;
@@ -120,6 +139,7 @@ export interface DashboardCustomerCRM {
   ultimaLavagem: string;
   diasSemLavar: number | null;
   precisaReativacao: boolean;
+  magicLink: string;
 }
 
 export interface DashboardAnalytics {
@@ -1284,17 +1304,54 @@ export class SheetsService {
     const normalizedPhone = normalizePhoneBR(query);
     if (!normalizedPhone) return null;
 
-    const matches = all.filter((a) => {
-      const rowPhone = normalizePhoneBR(a.Cliente_Whats);
-      return (
-        rowPhone === normalizedPhone ||
-        rowPhone.endsWith(normalizedPhone.slice(-8)) ||
-        normalizedPhone.endsWith(rowPhone.slice(-8))
-      );
-    });
+    const matches = all.filter((a) => phonesMatchBR(a.Cliente_Whats, normalizedPhone));
 
     if (matches.length === 0) return null;
     return matches[matches.length - 1];
+  }
+
+  public async findCustomerProfileByPhone(phoneRaw: string): Promise<CustomerProfile | null> {
+    const normalizedPhone = normalizePhoneBR(phoneRaw);
+    if (!normalizedPhone) return null;
+
+    const all = await this.listAgendamentos();
+    const matches = all.filter((a) => phonesMatchBR(a.Cliente_Whats, normalizedPhone));
+    if (matches.length === 0) return null;
+
+    // Newest first (by order of append / Data_Criacao)
+    const newestFirst = [...matches].reverse();
+    const latest = newestFirst[0];
+
+    const seenPlates = new Set<string>();
+    const veiculos: CustomerVehicle[] = [];
+    for (const item of newestFirst) {
+      const placaClean = String(item.Placa || '').trim().toUpperCase();
+      const veiculoClean = String(item.Veiculo || '').trim();
+      if (!veiculoClean && !placaClean) continue;
+      const dedupKey = placaClean.replace(/[^A-Z0-9]/g, '') || veiculoClean.toLowerCase();
+      if (seenPlates.has(dedupKey)) continue;
+      seenPlates.add(dedupKey);
+      veiculos.push({ veiculo: veiculoClean, placa: placaClean });
+    }
+
+    const confirmed = matches.filter((a) => this.isConfirmedForMonthlyGoal(a));
+    let ultimaLavagem = '';
+    for (const item of confirmed) {
+      if (item.Data_Servico && item.Data_Servico > ultimaLavagem) {
+        ultimaLavagem = item.Data_Servico;
+      }
+    }
+
+    return {
+      clienteWhats: normalizePhoneBR(latest.Cliente_Whats) || normalizedPhone,
+      clienteNome: latest.Cliente_Nome,
+      endereco: latest.Endereco,
+      veiculos,
+      ultimoServico: latest.Servico || undefined,
+      ultimaLavagem: ultimaLavagem || undefined,
+      totalAgendamentos: matches.length,
+      lavagensConfirmadas: confirmed.length,
+    };
   }
 
   public async findLavadorByMotoId(motoId: string): Promise<LavadorRecord> {
@@ -2056,7 +2113,7 @@ export class SheetsService {
     >();
 
     for (const a of agendamentos) {
-      const phoneKey = normalizePhoneBR(a.Cliente_Whats) || a.Cliente_Nome.toLowerCase();
+      const phoneKey = getPhoneMatchKeyBR(a.Cliente_Whats) || a.Cliente_Nome.toLowerCase();
       if (!phoneKey) continue;
       const existing = customerMap.get(phoneKey) || {
         clienteWhats: normalizePhoneBR(a.Cliente_Whats) || a.Cliente_Whats,
@@ -2109,6 +2166,7 @@ export class SheetsService {
           ultimaLavagem: c.ultimaLavagem,
           diasSemLavar,
           precisaReativacao: diasSemLavar !== null && diasSemLavar >= 15,
+          magicLink: c.clienteWhats ? buildCustomerMagicLink(c.clienteWhats) : '',
         };
       })
       .sort((a, b) => b.totalGasto - a.totalGasto || b.totalAgendamentos - a.totalAgendamentos);

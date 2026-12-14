@@ -135,6 +135,72 @@
             </div>
           </div>
 
+          <!-- Returning Customer Banner (localStorage / Magic Link / OTP) -->
+          <div id="returning-customer-banner" class="returning-banner hidden" aria-live="polite">
+            <div class="returning-banner-top">
+              <div>
+                <strong id="returning-greeting">👋 Bem-vindo de volta!</strong>
+                <span id="returning-subtitle">Seus dados salvos foram preenchidos automaticamente.</span>
+              </div>
+              <button type="button" id="clear-saved-profile-btn" class="text-action-btn">
+                Trocar / Limpar
+              </button>
+            </div>
+            <div id="saved-vehicles-wrap" class="saved-vehicles-wrap hidden">
+              <small>Escolha um veículo salvo:</small>
+              <div id="saved-vehicles-list" class="saved-vehicles-list"></div>
+            </div>
+          </div>
+
+          <!-- Quick WhatsApp 4-digit OTP Lookup for Returning Customers -->
+          <div id="customer-lookup-box" class="lookup-box">
+            <div class="lookup-header">
+              <div>
+                <strong>⚡ Já agendou antes pelo site ou WhatsApp?</strong>
+                <small>Receba um código de 4 dígitos no WhatsApp para preencher seus dados automaticamente.</small>
+              </div>
+              <button type="button" id="toggle-lookup-btn" class="btn btn-outline btn-sm">
+                Preencher automático
+              </button>
+            </div>
+
+            <div id="lookup-panel" class="lookup-panel hidden">
+              <div id="lookup-phone-step" class="lookup-row">
+                <input
+                  type="tel"
+                  id="lookup-phone-input"
+                  placeholder="Seu WhatsApp com DDD (ex: 91 99999-9999)"
+                  autocomplete="tel"
+                />
+                <button type="button" id="lookup-request-btn" class="btn btn-secondary">
+                  Enviar código
+                </button>
+              </div>
+
+              <div id="lookup-code-step" class="lookup-code-step hidden">
+                <p id="lookup-code-prompt" class="lookup-prompt"></p>
+                <div class="lookup-row">
+                  <input
+                    type="text"
+                    id="lookup-code-input"
+                    inputmode="numeric"
+                    autocomplete="one-time-code"
+                    maxlength="4"
+                    placeholder="Código de 4 dígitos"
+                  />
+                  <button type="button" id="lookup-verify-btn" class="btn btn-primary">
+                    Confirmar código
+                  </button>
+                  <button type="button" id="lookup-resend-btn" class="text-action-btn">
+                    Trocar número
+                  </button>
+                </div>
+              </div>
+
+              <p id="lookup-feedback" class="feedback-msg hidden" aria-live="polite"></p>
+            </div>
+          </div>
+
           <div class="form-fields">
             <div class="field-group">
               <label for="cliente-nome">Nome completo *</label>

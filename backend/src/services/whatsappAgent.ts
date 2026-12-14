@@ -11,7 +11,11 @@ import {
   getBelemNow,
   normalizePhoneBR,
 } from '../utils/dateNormalizer.js';
-import { sheetsService, type SlotAvailabilityResult } from './sheetsService.js';
+import {
+  sheetsService,
+  type CustomerProfile,
+  type SlotAvailabilityResult,
+} from './sheetsService.js';
 import { createBookingWithPix } from './bookingOrchestrator.js';
 
 export interface AgentReplyResult {
@@ -184,6 +188,7 @@ export function buildSalesSystemPrompt(params: {
   profileName?: string;
   referenceDate?: Date;
   upcomingAvailability?: SlotAvailabilityResult[];
+  customerProfile?: CustomerProfile | null;
 }): string {
   const nowBelem = getBelemNow(params.referenceDate || new Date());
   const tomorrowIso = addDaysToIsoDate(nowBelem.isoDate, 1);
@@ -214,15 +219,31 @@ export function buildSalesSystemPrompt(params: {
       ? `\n=== AGENDA REAL EM TEMPO REAL (PRÓXIMOS ${upcomingLines.length} DIAS — FONTE OFICIAL) ===\n${upcomingLines.join('\n')}\n`
       : '';
 
+  const cp = params.customerProfile;
+  const returningCustomerSection = cp
+    ? `\n=== CLIENTE RECORRENTE IDENTIFICADO (JÁ TEM CADASTRO!) ===
+- Nome completo: ${cp.clienteNome}
+- WhatsApp: ${cp.clienteWhats}
+- Último endereço salvo: ${cp.endereco}
+- Veículo(s) cadastrado(s): ${cp.veiculos.map((v) => `${v.veiculo} (Placa: ${v.placa})`).join(' | ')}
+- Último serviço escolhido: ${cp.ultimoServico || 'Não informado'}
+- Total de agendamentos anteriores: ${cp.totalAgendamentos} (${cp.lavagensConfirmadas} confirmado(s))
+REGRA PARA CLIENTE RECORRENTE:
+- Cumprimente pelo nome como cliente da casa!
+- NÃO peça novamente Nome, Endereço, Veículo ou Placa do zero!
+- Apenas confirme rapidamente se vai ser para o mesmo veículo e endereço salvos (ex.: "Vai ser pro mesmo *${cp.veiculos[0]?.veiculo || 'carro'} (${cp.veiculos[0]?.placa || ''})* no endereço *${cp.endereco}*?").
+- Se o cliente confirmar ("sim", "mesmo carro", "mesmo endereço", etc.), reutilize esses dados cadastrados diretamente ao chamar \`criar_agendamento_pix\`. Só troque o que ele pedir.\n`
+    : '';
+
   return `Você é ${env.gemini.agentPersonaName}, consultor(a) digital de atendimento e vendas da *Eco Jato Delivery* (lavagem automotiva ecológica a domicílio em Belém e Ananindeua, PA).
 
 === CONTEXTO OPERACIONAL ATUAL ===
 - Data e hora atual em Belém (UTC-3): ${formatISOToBR(nowBelem.isoDate)} (${nowBelem.isoDate}, ${getWeekdayPTBR(nowBelem.isoDate)}) às ${String(nowBelem.hour).padStart(2, '0')}:${String(nowBelem.minute).padStart(2, '0')}
 - Amanhã: ${formatISOToBR(tomorrowIso)} (${tomorrowIso}, ${getWeekdayPTBR(tomorrowIso)})
 - WhatsApp deste cliente: ${params.customerPhone}
-- Nome do perfil WhatsApp (se disponível): ${params.profileName || 'Não identificado'}
+- Nome do perfil WhatsApp (se disponível): ${cp?.clienteNome || params.profileName || 'Não identificado'}
 - Regra para hoje: exige no mínimo 2 horas de antecedência (já refletida na agenda real abaixo).
-${liveScheduleSection}
+${returningCustomerSection}${liveScheduleSection}
 === REGRAS ABSOLUTAS SOBRE AGENDA E HONESTIDADE (PROIBIDO INVENTAR) ===
 - NUNCA sugira, mencione ou prometa como disponível qualquer data ou horário que NÃO esteja listado em "LIVRES" na AGENDA REAL acima ou retornado agora pela tool \`consultar_horarios_disponiveis\`.
 - Se uma data estiver como "SEM VAGAS / INDISPONÍVEL", informe claramente que aquela data está sem vagas/fechada e sugira SOMENTE as próximas datas e horários que aparecem como "LIVRES" (ex.: se de hoje até dia 18 estiver fechado e dia 19 estiver livre, diga diretamente que a próxima data com vagas é dia 19!).
@@ -527,14 +548,16 @@ export class WhatsAppAgentService {
         session.history = session.history.slice(-MAX_HISTORY_MESSAGES);
       }
 
-      const upcomingAvailability = await sheetsService
-        .consultarProximosDiasDisponiveis(10)
-        .catch(() => []);
+      const [upcomingAvailability, customerProfile] = await Promise.all([
+        sheetsService.consultarProximosDiasDisponiveis(10).catch(() => []),
+        sheetsService.findCustomerProfileByPhone(normalizedPhone).catch(() => null),
+      ]);
 
       const systemInstruction = buildSalesSystemPrompt({
         customerPhone: normalizedPhone,
         profileName: session.profileName,
         upcomingAvailability,
+        customerProfile,
       });
 
       const toolCallsExecuted: string[] = [];

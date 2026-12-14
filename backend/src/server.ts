@@ -14,6 +14,12 @@ import {
 } from './config/catalog.js';
 import { formatISOToBR, getBelemNow } from './utils/dateNormalizer.js';
 import { verifyActionToken, type WasherActionStatus } from './utils/actionLinks.js';
+import {
+  createCustomerOtp,
+  maskCustomerName,
+  verifyCustomerMagicToken,
+  verifyCustomerOtp,
+} from './utils/customerAuth.js';
 import { sheetsService } from './services/sheetsService.js';
 import { mercadoPagoService } from './services/mercadopago.js';
 import { calendarService } from './services/calendarService.js';
@@ -279,6 +285,112 @@ export function createApp(options?: { basePath?: string }): express.Express {
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Erro ao validar cupom.',
+      });
+    }
+  });
+
+  // ===========================================================================
+  // Returning Customer Autofill (4-digit WhatsApp OTP & Signed Magic Link)
+  // ===========================================================================
+
+  router.post('/api/customers/request-code', async (req: Request, res: Response) => {
+    try {
+      const phone = String(req.body?.phone || '').trim();
+      if (phone.replace(/\D/g, '').length < 8) {
+        res.status(400).json({ error: 'Informe um WhatsApp válido com DDD.' });
+        return;
+      }
+
+      const profile = await sheetsService.findCustomerProfileByPhone(phone);
+      if (!profile) {
+        res.status(404).json({
+          found: false,
+          error:
+            'Ainda não encontramos cadastro com este WhatsApp. Preencha seus dados abaixo uma única vez — salvaremos automaticamente para as próximas lavagens!',
+        });
+        return;
+      }
+
+      const otp = createCustomerOtp(profile.clienteWhats);
+      if (!otp.ok) {
+        res.status(429).json({
+          error: `Aguarde ${otp.retryAfterSeconds}s antes de solicitar um novo código.`,
+          retryAfterSeconds: otp.retryAfterSeconds,
+        });
+        return;
+      }
+
+      await notificationService.sendCustomerOtpWhatsApp({
+        phone: profile.clienteWhats,
+        name: profile.clienteNome,
+        code: otp.code,
+        expiresInMinutes: otp.expiresInMinutes,
+      });
+
+      res.json({
+        ok: true,
+        maskedName: maskCustomerName(profile.clienteNome),
+        expiresInMinutes: otp.expiresInMinutes,
+        ...(env.demoMode ? { demoCode: otp.code } : {}),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Não foi possível enviar o código no WhatsApp agora.',
+      });
+    }
+  });
+
+  router.post('/api/customers/verify-code', async (req: Request, res: Response) => {
+    try {
+      const phone = String(req.body?.phone || '').trim();
+      const code = String(req.body?.code || '').trim();
+      if (!phone || !code) {
+        res.status(400).json({ error: 'Informe o WhatsApp e o código de 4 dígitos.' });
+        return;
+      }
+
+      const check = verifyCustomerOtp(phone, code);
+      if (!check.ok) {
+        res.status(401).json({ error: check.reason });
+        return;
+      }
+
+      const profile = await sheetsService.findCustomerProfileByPhone(phone);
+      if (!profile) {
+        res.status(404).json({ error: 'Cadastro não encontrado.' });
+        return;
+      }
+
+      res.json({ ok: true, profile });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao validar o código.',
+      });
+    }
+  });
+
+  router.get('/api/customers/magic', async (req: Request, res: Response) => {
+    try {
+      const token = String(req.query.c || '').trim();
+      const verified = verifyCustomerMagicToken(token);
+      if (!verified) {
+        res.status(401).json({ error: 'Link de acesso rápido inválido ou expirado.' });
+        return;
+      }
+
+      const profile = await sheetsService.findCustomerProfileByPhone(verified.phone);
+      if (!profile) {
+        res.status(404).json({ error: 'Cadastro do cliente não encontrado.' });
+        return;
+      }
+
+      res.json({ ok: true, profile });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar dados salvos.',
       });
     }
   });

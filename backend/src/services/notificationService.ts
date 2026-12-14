@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { formatBRL } from '../config/catalog.js';
 import { formatISOToBR, normalizePhoneBR } from '../utils/dateNormalizer.js';
 import { buildWasherActionLinks } from '../utils/actionLinks.js';
+import { buildCustomerMagicLink } from '../utils/customerAuth.js';
 import type {
   AgendamentoRecord,
   CommissionCalculation,
@@ -199,14 +200,38 @@ export class NotificationService {
     record: AgendamentoRecord;
   }): Promise<void> {
     const { record } = params;
+    const magicLink = buildCustomerMagicLink(record.Cliente_Whats);
     const message = [
       `✨ *Lavagem concluída com sucesso!*`,
       ``,
       `A OS *${record.ID_OS}* do seu *${record.Veiculo}* foi finalizada pela equipe da *Eco Jato Delivery*.`,
       `Esperamos que tenha ficado brilhando! 💚 Se precisar de qualquer ajuste ou quiser agendar a próxima, é só chamar por aqui.`,
+      ``,
+      `⚡ *Agendamento rápido (dados já preenchidos):*`,
+      magicLink,
     ].join('\n');
 
     await this.sendWhatsAppText(record.Cliente_Whats, message);
+  }
+
+  public async sendCustomerOtpWhatsApp(params: {
+    phone: string;
+    name: string;
+    code: string;
+    expiresInMinutes: number;
+  }): Promise<void> {
+    const firstName = params.name.trim().split(/\s+/)[0] || 'cliente';
+    const message = [
+      `🔐 *Código de acesso rápido — Eco Jato Delivery*`,
+      ``,
+      `Olá, ${firstName}! Use este código no site para preencher seus dados automaticamente:`,
+      ``,
+      `👉 *${params.code}*`,
+      ``,
+      `Válido por ${params.expiresInMinutes} minutos. Se você não solicitou, pode ignorar esta mensagem.`,
+    ].join('\n');
+
+    await this.sendWhatsAppText(params.phone, message);
   }
 
   // ===========================================================================
