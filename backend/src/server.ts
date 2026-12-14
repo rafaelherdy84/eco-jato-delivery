@@ -630,18 +630,29 @@ export function createApp(options?: { basePath?: string }): express.Express {
         return;
       }
 
-      const reply = await whatsappAgentService.handleIncomingMessage({
-        phone: parsed.phone,
-        text: parsed.text,
-        profileName: parsed.profileName,
-      });
+      // Mostra "digitando..." imediatamente no WhatsApp do cliente enquanto a IA processa
+      void notificationService.sendWhatsAppPresence(parsed.phone, 'composing', 4500);
 
-      // 1. Envia as bolhas humanizadas (incluindo resumo do pedido + dados do lavador)
+      let reply;
+      try {
+        reply = await whatsappAgentService.handleIncomingMessage({
+          phone: parsed.phone,
+          text: parsed.text,
+          profileName: parsed.profileName,
+        });
+      } catch (agentErr) {
+        void notificationService.sendWhatsAppPresence(parsed.phone, 'paused', 100);
+        throw agentErr;
+      }
+
+      // 1. Envia as bolhas humanizadas com "digitando..." proporcional ao tamanho do texto
       await notificationService.sendWhatsAppBubbles(parsed.phone, reply.bubbles);
 
       // 2. Se gerou Pix, envia o código Pix Copia e Cola em uma mensagem ISOLADA
       if (reply.isolatedPixCode) {
-        await notificationService.sendWhatsAppText(parsed.phone, reply.isolatedPixCode);
+        await notificationService.sendWhatsAppText(parsed.phone, reply.isolatedPixCode, {
+          typingDelayMs: 900,
+        });
       }
 
       res.status(200).json({

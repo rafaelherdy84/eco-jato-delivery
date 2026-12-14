@@ -51,7 +51,55 @@ export class NotificationService {
   // WhatsApp Outbound (Evolution API / Z-API / Mock)
   // ===========================================================================
 
-  public async sendWhatsAppText(phoneRaw: string, text: string): Promise<void> {
+  /**
+   * Sends WhatsApp chat presence ("composing" = digitando... / "paused") on Evolution API.
+   * Best-effort: never throws so it cannot block or break message delivery.
+   */
+  public async sendWhatsAppPresence(
+    phoneRaw: string,
+    presence: 'composing' | 'paused' = 'composing',
+    delayMs = 3500
+  ): Promise<void> {
+    if (env.demoMode || env.whatsapp.provider !== 'evolution') return;
+    if (!env.whatsapp.evolutionUrl || !env.whatsapp.evolutionApiKey) return;
+
+    const phone = normalizePhoneBR(phoneRaw);
+    if (!phone) return;
+
+    try {
+      const url = `${env.whatsapp.evolutionUrl}/chat/sendPresence/${encodeURIComponent(
+        env.whatsapp.evolutionInstance
+      )}`;
+      await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: env.whatsapp.evolutionApiKey,
+        },
+        body: JSON.stringify({
+          number: phone,
+          delay: Math.max(100, Math.min(12000, Math.round(delayMs))),
+          presence,
+        }),
+      });
+    } catch (error) {
+      console.warn('[WhatsApp] Falha não-crítica ao enviar presença (digitando):', error);
+    }
+  }
+
+  public computeHumanTypingDelayMs(text: string, isFirstBubble = false): number {
+    const len = text.trim().length;
+    if (isFirstBubble) {
+      return Math.min(1500, Math.max(700, Math.round(len * 10)));
+    }
+    return Math.min(3000, Math.max(1200, Math.round(len * 18)));
+  }
+
+  public async sendWhatsAppText(
+    phoneRaw: string,
+    text: string,
+    options?: { typingDelayMs?: number }
+  ): Promise<void> {
     const phone = normalizePhoneBR(phoneRaw);
     const message = text.trim();
     if (!phone || !message) return;
@@ -75,6 +123,11 @@ export class NotificationService {
         return;
       }
 
+      const typingDelay =
+        options?.typingDelayMs !== undefined
+          ? Math.max(200, Math.min(5000, Math.round(options.typingDelayMs)))
+          : this.computeHumanTypingDelayMs(message, true);
+
       const url = `${env.whatsapp.evolutionUrl}/message/sendText/${encodeURIComponent(
         env.whatsapp.evolutionInstance
       )}`;
@@ -87,7 +140,7 @@ export class NotificationService {
         body: JSON.stringify({
           number: phone,
           text: message,
-          delay: 600,
+          delay: typingDelay,
         }),
       });
 
@@ -121,6 +174,7 @@ export class NotificationService {
         body: JSON.stringify({
           phone,
           message,
+          delayTyping: Math.max(1, Math.min(5, Math.round((options?.typingDelayMs || 1500) / 1000))),
         }),
       });
 
@@ -134,13 +188,14 @@ export class NotificationService {
   public async sendWhatsAppBubbles(
     phoneRaw: string,
     bubbles: string[],
-    delayMs = 550
+    pauseBetweenBubblesMs = 350
   ): Promise<void> {
     const cleanBubbles = bubbles.map((b) => b.trim()).filter(Boolean);
     for (let i = 0; i < cleanBubbles.length; i++) {
-      await this.sendWhatsAppText(phoneRaw, cleanBubbles[i]);
-      if (i < cleanBubbles.length - 1 && !env.demoMode && delayMs > 0) {
-        await sleep(delayMs);
+      const typingDelayMs = this.computeHumanTypingDelayMs(cleanBubbles[i], i === 0);
+      await this.sendWhatsAppText(phoneRaw, cleanBubbles[i], { typingDelayMs });
+      if (i < cleanBubbles.length - 1 && !env.demoMode && pauseBetweenBubblesMs > 0) {
+        await sleep(pauseBetweenBubblesMs);
       }
     }
   }
