@@ -19,7 +19,9 @@ import { maskCustomerName } from '../utils/customerAuth.js';
 import {
   REQUIRED_PHOTOS_PER_STAGE,
   sheetsService,
+  type AgendamentoRecord,
   type OsPhotoRecord,
+  type WasherExtraChargeRecord,
 } from '../services/sheetsService.js';
 import { mercadoPagoService } from '../services/mercadopago.js';
 import { notificationService } from '../services/notificationService.js';
@@ -28,6 +30,7 @@ import {
   confirmExtraPaymentAndDispatch,
   createWasherFieldExtraWithPix,
   handleWasherOperationalAction,
+  notifyCustomerWasherArrivedAction,
 } from '../services/bookingOrchestrator.js';
 
 const MAX_PHOTO_BYTES = 4 * 1024 * 1024; // 4 MB decoded
@@ -39,8 +42,23 @@ const uploadPhotoSchema = z.object({
 
 const createFieldExtraSchema = z.object({
   extras: z.array(z.string().min(1)).min(1, 'Selecione pelo menos um serviço extra.'),
-  sendToCustomerWhatsApp: z.boolean().optional().default(true),
 });
+
+/**
+ * Remove o telefone/WhatsApp do cliente antes de devolver qualquer dado ao lavador.
+ * Garante privacidade e impede contato direto ou pagamentos fora da Eco Jato.
+ */
+function sanitizeBookingForWasher<T extends AgendamentoRecord>(booking: T): Omit<T, 'Cliente_Whats'> {
+  const { Cliente_Whats: _omitted, ...safe } = booking;
+  return safe;
+}
+
+function sanitizeExtraForWasher<T extends WasherExtraChargeRecord>(
+  extra: T
+): Omit<T, 'clienteWhats' | 'pixCopiaCola'> {
+  const { clienteWhats: _omittedWhats, pixCopiaCola: _omittedPix, ...safe } = extra;
+  return safe;
+}
 
 function getWasherSession(req: Request): WasherSessionPayload {
   return (req as Request & { washerSession: WasherSessionPayload }).washerSession;
@@ -249,13 +267,10 @@ export function createWasherRouter(): Router {
         const afterPhotos = photos.filter((p) => p.stage === 'after');
         const fieldExtras = allExtras
           .filter((e) => e.osCode.toUpperCase() === b.ID_OS.toUpperCase())
-          .map((e) => ({
-            ...e,
-            paymentUrl: `${env.baseUrl}/pagar-extra/${encodeURIComponent(e.id)}`,
-          }));
+          .map((e) => sanitizeExtraForWasher(e));
 
         return {
-          ...b,
+          ...sanitizeBookingForWasher(b),
           photos,
           beforePhotosCount: beforePhotos.length,
           afterPhotosCount: afterPhotos.length,
@@ -313,7 +328,15 @@ export function createWasherRouter(): Router {
       const session = getWasherSession(req);
       const cycleParam = typeof req.query.cycle === 'string' ? req.query.cycle : undefined;
       const report = await sheetsService.getWasherCycleReport(session.idMoto, cycleParam);
-      res.json({ ok: true, report });
+      const safeReport = {
+        ...report,
+        bookings: report.bookings.map((b) => ({
+          ...sanitizeBookingForWasher(b),
+          fieldExtras: b.fieldExtras.map((e) => sanitizeExtraForWasher(e)),
+        })),
+        extraCharges: report.extraCharges.map((e) => sanitizeExtraForWasher(e)),
+      };
+      res.json({ ok: true, report: safeReport });
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Erro ao carregar extrato do ciclo.',
@@ -322,8 +345,28 @@ export function createWasherRouter(): Router {
   });
 
   // ===========================================================================
-  // Operação da OS (A Caminho / Fotos 4+4 / Concluir)
+  // Operação da OS (A Caminho / Cheguei no Local / Fotos 4+4 / Concluir)
   // ===========================================================================
+
+  router.post('/os/:osCode/notify-arrival', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const result = await notifyCustomerWasherArrivedAction({
+        osCode,
+        idMoto: session.idMoto,
+      });
+      res.json({
+        ok: true,
+        sent: result.sent,
+        osCode: result.record.ID_OS,
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao avisar chegada ao cliente.',
+      });
+    }
+  });
 
   router.post('/os/:osCode/status', async (req: Request, res: Response) => {
     try {
@@ -355,7 +398,7 @@ export function createWasherRouter(): Router {
       res.json({
         ok: true,
         changed: result.changed,
-        booking: result.record,
+        booking: sanitizeBookingForWasher(result.record),
       });
     } catch (error) {
       if (error instanceof PhotosRequiredError) {
@@ -474,13 +517,11 @@ export function createWasherRouter(): Router {
         osCode,
         idMoto: session.idMoto,
         extras: parsed.data.extras,
-        sendToCustomerWhatsApp: parsed.data.sendToCustomerWhatsApp,
       });
 
       res.status(201).json({
         ok: true,
-        extraCharge: result.extraCharge,
-        paymentUrl: result.paymentUrl,
+        extraCharge: sanitizeExtraForWasher(result.extraCharge),
         sentWhatsApp: result.sentWhatsApp,
       });
     } catch (error) {
@@ -516,10 +557,10 @@ export function createWasherRouter(): Router {
         paymentUrl,
       });
 
-      res.json({ ok: true, paymentUrl });
+      res.json({ ok: true, sentViaEcoJato: true });
     } catch (error) {
       res.status(500).json({
-        error: error instanceof Error ? error.message : 'Erro ao enviar cobrança no WhatsApp.',
+        error: error instanceof Error ? error.message : 'Erro ao enviar cobrança pelo WhatsApp da Eco Jato.',
       });
     }
   });
@@ -560,8 +601,7 @@ export function createWasherRouter(): Router {
 
       res.json({
         ok: true,
-        extraCharge,
-        paymentUrl: `${env.baseUrl}/pagar-extra/${encodeURIComponent(extraCharge.id)}`,
+        extraCharge: sanitizeExtraForWasher(extraCharge),
       });
     } catch (error) {
       res.status(500).json({

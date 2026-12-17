@@ -226,6 +226,38 @@ export async function handleWasherOperationalAction(params: {
   return { record: updated, washer, changed: true };
 }
 
+const arrivalCooldownMap = new Map<string, number>();
+const ARRIVAL_COOLDOWN_MS = 2 * 60 * 1000;
+
+export async function notifyCustomerWasherArrivedAction(params: {
+  osCode: string;
+  idMoto: string;
+}): Promise<{ record: AgendamentoRecord; washer: LavadorRecord; sent: boolean }> {
+  const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  if (!existing) {
+    throw new Error(`OS ${params.osCode} não encontrada.`);
+  }
+  if (existing.Unidade_Moto.toUpperCase() !== params.idMoto.trim().toUpperCase()) {
+    throw new Error(`Esta OS pertence a outra unidade móvel.`);
+  }
+  if (INACTIVE_BOOKING_STATUSES.has(existing.Status_OS.toLowerCase())) {
+    throw new Error(`Não é possível avisar chegada em uma OS ${existing.Status_OS}.`);
+  }
+
+  const now = Date.now();
+  const last = arrivalCooldownMap.get(existing.ID_OS) || 0;
+  if (now - last < ARRIVAL_COOLDOWN_MS) {
+    const secs = Math.ceil((ARRIVAL_COOLDOWN_MS - (now - last)) / 1000);
+    throw new Error(`Aviso de chegada já enviado recentemente. Aguarde ${secs}s para enviar novamente.`);
+  }
+
+  const washer = await sheetsService.findLavadorByMotoId(existing.Unidade_Moto);
+  await notificationService.notifyCustomerWasherArrived({ record: existing, washer });
+  arrivalCooldownMap.set(existing.ID_OS, now);
+
+  return { record: existing, washer, sent: true };
+}
+
 export interface CreateFieldExtraWithPixResult {
   extraCharge: WasherExtraChargeRecord;
   paymentUrl: string;
@@ -238,7 +270,6 @@ export async function createWasherFieldExtraWithPix(
     osCode: string;
     idMoto: string;
     extras: string[];
-    sendToCustomerWhatsApp?: boolean;
   },
   referenceDate: Date = new Date()
 ): Promise<CreateFieldExtraWithPixResult> {
@@ -296,17 +327,16 @@ export async function createWasherFieldExtraWithPix(
 
   const paymentUrl = `${env.baseUrl}/pagar-extra/${encodeURIComponent(extraCharge.id)}`;
   let sentWhatsApp = false;
-  if (params.sendToCustomerWhatsApp !== false) {
-    try {
-      await notificationService.sendCustomerExtraPaymentLinkWhatsApp({
-        record,
-        extraCharge,
-        paymentUrl,
-      });
-      sentWhatsApp = true;
-    } catch (err) {
-      console.error('[Orchestrator] Erro ao enviar link de extra no WhatsApp do cliente:', err);
-    }
+  // Disparo SEMPRE automático pelo WhatsApp oficial da Eco Jato (o lavador nunca tem contato direto com o cliente)
+  try {
+    await notificationService.sendCustomerExtraPaymentLinkWhatsApp({
+      record,
+      extraCharge,
+      paymentUrl,
+    });
+    sentWhatsApp = true;
+  } catch (err) {
+    console.error('[Orchestrator] Erro ao enviar link de extra no WhatsApp oficial da Eco Jato:', err);
   }
 
   return {

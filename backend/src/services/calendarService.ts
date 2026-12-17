@@ -67,7 +67,7 @@ export class CalendarService {
       ``,
       `👤 CLIENTE`,
       `Nome: ${record.Cliente_Nome}`,
-      `WhatsApp: ${record.Cliente_Whats}`,
+      `Contato: Avisos automáticos pelo WhatsApp oficial da Eco Jato`,
       `Endereço: ${record.Endereco}`,
       ``,
       `🚘 VEÍCULO & SERVIÇO`,

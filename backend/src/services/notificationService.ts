@@ -254,6 +254,24 @@ export class NotificationService {
     await this.sendWhatsAppText(record.Cliente_Whats, message);
   }
 
+  public async notifyCustomerWasherArrived(params: {
+    record: AgendamentoRecord;
+    washer: LavadorRecord;
+  }): Promise<void> {
+    const { record, washer } = params;
+    const washerName = `${washer.Nome} ${washer.Sobrenome}`.trim();
+    const message = [
+      `🔔 *${washerName} chegou ao seu endereço!*`,
+      ``,
+      `Nossa unidade móvel (${washer.Moto_Modelo} ${washer.Cor}, placa ${washer.Placa}) já está no local para a OS *${record.ID_OS}*:`,
+      `📍 ${record.Endereco}`,
+      ``,
+      `Por favor, libere o acesso na portaria/garagem. Qualquer recado para a equipe, responda diretamente por este WhatsApp oficial da *Eco Jato Delivery*! 💚`,
+    ].join('\n');
+
+    await this.sendWhatsAppText(record.Cliente_Whats, message);
+  }
+
   public async notifyCustomerWashCompleted(params: {
     record: AgendamentoRecord;
   }): Promise<void> {
@@ -357,7 +375,7 @@ export class NotificationService {
       ``,
       `🧾 *OS:* ${record.ID_OS}`,
       `📅 *Data:* ${formatISOToBR(record.Data_Servico)} às *${record.Horario}*`,
-      `👤 *Cliente:* ${record.Cliente_Nome} (${record.Cliente_Whats})`,
+      `👤 *Cliente:* ${record.Cliente_Nome}`,
       `🚗 *Veículo:* ${record.Veiculo} — Placa *${record.Placa}*`,
       `🧼 *Serviço:* ${record.Servico}${extrasLine}`,
       `📍 *Endereço:* ${record.Endereco}`,
@@ -409,7 +427,7 @@ export class NotificationService {
               : '🟢 Confirmado';
       return [
         `*${idx + 1}) ${b.Horario} — ${b.ID_OS}* (${statusBadge})`,
-        `   👤 ${b.Cliente_Nome} (${b.Cliente_Whats})`,
+        `   👤 ${b.Cliente_Nome}`,
         `   🚗 ${b.Veiculo} (${b.Placa})`,
         `   🧼 ${b.Servico}${extras}`,
         `   📍 ${b.Endereco}`,
@@ -471,15 +489,17 @@ export class NotificationService {
     const bubble1 = [
       `✨ *Serviço Extra Adicionado — Eco Jato Delivery*`,
       ``,
-      `Olá, ${firstName}! Conforme combinado no atendimento do seu *${record.Veiculo}* (OS *${record.ID_OS}*), geramos o Pix para:`,
+      `Olá, ${firstName}! Conforme combinado no atendimento do seu *${record.Veiculo}* (OS *${record.ID_OS}*), geramos o pagamento oficial da *Eco Jato Delivery* para:`,
       extrasList,
       ``,
       `💰 *Total do Extra:* ${formatBRL(extraCharge.valorTotal)}`,
       ``,
-      `🔗 *Pague pelo QR Code / Link:*`,
+      `🔗 *Pague pelo QR Code / Link oficial:*`,
       paymentUrl,
       ``,
-      `Ou copie o código *Pix Copia e Cola* na próxima mensagem. Assim que cair, confirmamos automaticamente! 💚`,
+      `Ou copie o código *Pix Copia e Cola* na próxima mensagem. Assim que cair, confirmamos automaticamente e liberamos o lavador para executar! 💚`,
+      ``,
+      `🔒 _Para sua segurança e garantia Eco Jato, todos os pagamentos são realizados exclusivamente pelos canais oficiais da Eco Jato Delivery._`,
     ].join('\n');
 
     await this.sendWhatsAppBubbles(record.Cliente_Whats, [bubble1, extraCharge.pixCopiaCola]);
@@ -546,7 +566,7 @@ export class NotificationService {
       ``,
       `OS: ${record.ID_OS}`,
       `Data/Hora: ${formatISOToBR(record.Data_Servico)} às ${record.Horario}`,
-      `Cliente: ${record.Cliente_Nome} (${record.Cliente_Whats})`,
+      `Cliente: ${record.Cliente_Nome}`,
       `Endereço: ${record.Endereco}`,
       `Veículo: ${record.Veiculo} | Placa: ${record.Placa}`,
       `Serviço: ${record.Servico}`,
@@ -568,7 +588,7 @@ export class NotificationService {
         <div style="padding: 24px; background: #FFFFFF;">
           <p style="margin-top: 0;">Olá, <strong>${washerFullName}</strong> (${washer.ID_Moto})!</p>
           <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
-            <tr><td style="padding: 6px 0; color: #52736B;">Cliente:</td><td style="padding: 6px 0;"><strong>${record.Cliente_Nome}</strong> (${record.Cliente_Whats})</td></tr>
+            <tr><td style="padding: 6px 0; color: #52736B;">Cliente:</td><td style="padding: 6px 0;"><strong>${record.Cliente_Nome}</strong></td></tr>
             <tr><td style="padding: 6px 0; color: #52736B;">Endereço:</td><td style="padding: 6px 0;">${record.Endereco}</td></tr>
             <tr><td style="padding: 6px 0; color: #52736B;">Veículo:</td><td style="padding: 6px 0;">${record.Veiculo} — Placa <strong>${record.Placa}</strong></td></tr>
             <tr><td style="padding: 6px 0; color: #52736B;">Serviço:</td><td style="padding: 6px 0;"><strong>${record.Servico}</strong></td></tr>

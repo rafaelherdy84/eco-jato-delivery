@@ -4,6 +4,7 @@ import { buildWasherPortalMagicLink } from '../utils/washerAuth.js';
 import {
   PhotosRequiredError,
   handleWasherOperationalAction,
+  notifyCustomerWasherArrivedAction,
 } from './bookingOrchestrator.js';
 import { notificationService } from './notificationService.js';
 import {
@@ -251,6 +252,49 @@ export async function handleWasherIncomingWhatsApp(
     };
   }
 
+  // 4.5. Comando: Cheguei no local / Portaria (avisa cliente pelo WhatsApp oficial da Eco Jato)
+  if (/\b(cheguei|no local|portaria|estou aqui)\b/.test(cmd)) {
+    const targetOs = await resolveActiveOsForWasher(
+      washer.ID_Moto,
+      input.text,
+      ['em_deslocamento', 'confirmado'],
+      todayIso
+    );
+    if (!targetOs) {
+      return {
+        action: 'arrived_not_found',
+        bubbles: [
+          `🔔 Não encontrei nenhuma OS ativa hoje para avisar chegada, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
+        ],
+      };
+    }
+
+    try {
+      const res = await notifyCustomerWasherArrivedAction({
+        osCode: targetOs.ID_OS,
+        idMoto: washer.ID_Moto,
+      });
+      return {
+        action: 'arrived',
+        bubbles: [
+          [
+            `🔔 *Aviso de chegada enviado pelo WhatsApp oficial da Eco Jato!*`,
+            `🧾 OS *${res.record.ID_OS}* — ${res.record.Cliente_Nome}`,
+            `📍 ${res.record.Endereco}`,
+            ``,
+            `📲 Enviar fotos / gerar extra oficial no painel:`,
+            buildWasherPortalMagicLink(washer.ID_Moto, res.record.ID_OS),
+          ].join('\n'),
+        ],
+      };
+    } catch (error) {
+      return {
+        action: 'arrived_cooldown',
+        bubbles: [error instanceof Error ? error.message : 'Aguarde um momento para avisar novamente.'],
+      };
+    }
+  }
+
   // 5. Comando: Concluir Serviço (exige 4 fotos antes + 4 fotos depois!)
   if (/\b(concluir|finalizar|terminei|concluido|finalizado)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
@@ -314,7 +358,8 @@ export async function handleWasherIncomingWhatsApp(
     `Escolha o que precisa agora ou abra seu painel:`,
     `• Digite *agenda* — ver lavagens de hoje e mapas`,
     `• Digite *comissao* — ver ciclo mensal (fecha no último dia útil) e ganhos`,
-    `• Digite *a caminho* — avisar o cliente da próxima lavagem`,
+    `• Digite *a caminho* — avisar o cliente pela Eco Jato que você saiu`,
+    `• Digite *cheguei* — avisar o cliente pela Eco Jato que chegou no local`,
     `• Digite *concluir* — finalizar OS (após 4 fotos antes + 4 depois)`,
     `• Envie fotos com legenda *antes* ou *depois* — ou suba pelo painel`,
     ``,

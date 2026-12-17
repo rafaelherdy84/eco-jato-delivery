@@ -225,15 +225,14 @@
           </div>
         </div>
 
-        <label class="checkbox-row">
-          <input type="checkbox" id="extra-send-wa" checked />
-          <span>Enviar link + Pix Copia e Cola no WhatsApp do cliente automaticamente</span>
-        </label>
+        <div class="info-banner">
+          📲 <strong>Envio 100% pela Eco Jato:</strong> ao gerar, o link de pagamento e a chave Pix oficial serão enviados automaticamente do <strong>WhatsApp da Eco Jato</strong> direto para o cliente.
+        </div>
 
         <div id="extra-modal-error" class="alert-error hidden"></div>
 
         <button type="button" id="btn-generate-extra-pix" class="btn btn-primary btn-block btn-lg" disabled>
-          ⚡ Gerar Link &amp; QR Code Pix
+          ⚡ Gerar Pix e Enviar pela Eco Jato
         </button>
       </div>
 
@@ -242,20 +241,18 @@
           ⏳ Aguardando pagamento Pix do cliente...
         </div>
 
+        <div id="extra-sent-notice" class="info-banner">
+          ✅ Link de pagamento + chave Pix Copia e Cola enviados pelo <strong>WhatsApp oficial da Eco Jato</strong> para o cliente! Ele também pode escanear o QR Code abaixo:
+        </div>
+
         <div class="pix-qr-card">
-          <img id="extra-qr-img" alt="QR Code Pix do Extra" class="pix-qr-img" />
+          <img id="extra-qr-img" alt="QR Code Pix Oficial Eco Jato" class="pix-qr-img" />
           <div id="extra-result-details" class="pix-result-details"></div>
         </div>
 
         <div class="pix-actions-stack">
-          <button type="button" id="btn-copy-extra-pix" class="btn btn-primary btn-block">
-            📋 Copiar Pix Copia e Cola
-          </button>
-          <button type="button" id="btn-copy-extra-link" class="btn btn-outline btn-block">
-            🔗 Copiar Link de Pagamento
-          </button>
-          <button type="button" id="btn-resend-extra-wa" class="btn btn-outline btn-block">
-            📲 Enviar no WhatsApp do Cliente
+          <button type="button" id="btn-resend-extra-wa" class="btn btn-primary btn-block">
+            📲 Reenviar pelo WhatsApp da Eco Jato
           </button>
           <button type="button" id="btn-demo-pay-extra" class="btn btn-warning btn-block hidden">
             ⚡ [Demo] Simular Pagamento Pix do Extra

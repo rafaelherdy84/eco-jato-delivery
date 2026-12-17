@@ -132,7 +132,7 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     });
     assert.equal(confirmRes.status, 200);
 
-    // Verifica que o lavador MOTO-01 recebeu WhatsApp de novo agendamento com link do painel
+    // Verifica que o lavador MOTO-01 recebeu WhatsApp e e-mail de novo agendamento SEM expor telefone do cliente
     const newOutbox = notificationService.getOutboxLog().slice(outboxBefore);
     const washerNotif = newOutbox.find(
       (m) => m.channel === 'whatsapp' && m.to === '5591999990001' && m.body.includes(osCode)
@@ -140,6 +140,34 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     assert.ok(washerNotif, 'Lavador deve receber WhatsApp ao confirmar novo agendamento');
     assert.match(washerNotif.body, /4 fotos ANTES/);
     assert.match(washerNotif.body, /\/lavador\?w=/);
+    assert.doesNotMatch(washerNotif.body, /98444/);
+
+    const washerEmail = newOutbox.find((m) => m.channel === 'email' && m.body.includes(osCode));
+    assert.ok(washerEmail);
+    assert.doesNotMatch(washerEmail.body, /98444/);
+
+    const confirmBody = (await confirmRes.json()) as Record<string, any>;
+    assert.doesNotMatch(confirmBody.calendarEvent.description, /98444/);
+
+    // Agenda do lavador NÃO expõe Cliente_Whats em nenhum campo
+    const schedRes = await fetch(`${base}/api/washer/schedule`, { headers: washerHeaders });
+    assert.equal(schedRes.status, 200);
+    const schedText = await schedRes.text();
+    assert.doesNotMatch(schedText, /98444/);
+    assert.doesNotMatch(schedText, /Cliente_Whats/);
+
+    // Lavador pode avisar chegada pelo WhatsApp oficial da Eco Jato sem ver telefone do cliente
+    const outboxBeforeArrival = notificationService.getOutboxLog().length;
+    const arrivalRes = await fetch(`${base}/api/washer/os/${encodeURIComponent(osCode)}/notify-arrival`, {
+      method: 'POST',
+      headers: washerHeaders,
+    });
+    assert.equal(arrivalRes.status, 200);
+    const arrivalMsgs = notificationService.getOutboxLog().slice(outboxBeforeArrival);
+    assert.ok(
+      arrivalMsgs.some((m) => m.channel === 'whatsapp' && m.to === '5591984445555' && m.body.includes('chegou')),
+      'Eco Jato deve avisar chegada diretamente ao cliente pelo WhatsApp oficial'
+    );
 
     // 4. Tentar concluir OS SEM fotos -> bloqueado (400 PHOTOS_REQUIRED)
     const failComplete0 = await fetch(`${base}/api/washer/os/${encodeURIComponent(osCode)}/status`, {
@@ -187,12 +215,12 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     assert.equal(failComplete7.status, 400);
 
     // 6. Vender Extras em Campo pelo painel (Couro R$ 50 / R$ 15 comm + Vidros R$ 40 / R$ 12 comm = R$ 90 / R$ 27 comm)
+    const outboxBeforeExtra = notificationService.getOutboxLog().length;
     const createExtraRes = await fetch(`${base}/api/washer/os/${encodeURIComponent(osCode)}/extras`, {
       method: 'POST',
       headers: washerHeaders,
       body: JSON.stringify({
         extras: ['hidratacao_couro', 'cristalizacao_vidros'],
-        sendToCustomerWhatsApp: true,
       }),
     });
     assert.equal(createExtraRes.status, 201);
@@ -201,7 +229,19 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     assert.ok(extraId.startsWith('EXT-'));
     assert.equal(createdExtra.extraCharge.valorTotal, 90);
     assert.equal(createdExtra.extraCharge.comissaoLavador, 27);
-    assert.match(createdExtra.paymentUrl, /\/pagar-extra\/EXT-/);
+    assert.equal(createdExtra.sentWhatsApp, true);
+    // Privacidade: API do lavador NÃO retorna telefone do cliente nem chave copia-e-cola (enviados direto pela Eco Jato)
+    assert.equal(createdExtra.extraCharge.clienteWhats, undefined);
+    assert.equal(createdExtra.extraCharge.pixCopiaCola, undefined);
+
+    // Verifica que o WhatsApp oficial da Eco Jato enviou link + chave Pix direto para o cliente!
+    const extraWaMsgs = notificationService
+      .getOutboxLog()
+      .slice(outboxBeforeExtra)
+      .filter((m) => m.channel === 'whatsapp' && m.to === '5591984445555');
+    assert.equal(extraWaMsgs.length, 2, 'Eco Jato deve enviar link oficial + chave Pix isolada ao cliente');
+    assert.match(extraWaMsgs[0].body, new RegExp(`/pagar-extra/${extraId}`));
+    assert.match(extraWaMsgs[1].body, /ECO JATO DELIVERY/);
 
     // Página pública e API do checkout extra
     const payPageRes = await fetch(`${base}/pagar-extra/${encodeURIComponent(extraId)}`);
@@ -239,10 +279,12 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     const completedBody = (await okComplete.json()) as Record<string, any>;
     assert.equal(completedBody.booking.Status_OS, 'concluido');
 
-    // 8. Extrato do ciclo mensal mostra comissão imediata de R$ 27,00 mesmo dentro da Meta 50!
+    // 8. Extrato do ciclo mensal mostra comissão imediata de R$ 27,00 mesmo dentro da Meta 50 (e zero telefone cliente!)
     const cycleRes = await fetch(`${base}/api/washer/cycle`, { headers: washerHeaders });
     assert.equal(cycleRes.status, 200);
-    const cycleData = (await cycleRes.json()) as Record<string, any>;
+    const cycleRaw = await cycleRes.text();
+    assert.doesNotMatch(cycleRaw, /98444/);
+    const cycleData = JSON.parse(cycleRaw) as Record<string, any>;
     assert.equal(cycleData.report.confirmedWashesCount, 1);
     assert.equal(cycleData.report.completedWashesCount, 1);
     assert.equal(cycleData.report.washBaseCommissionTotal, 0);
@@ -250,12 +292,16 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     assert.equal(cycleData.report.totalCommissionToReceive, 27);
     assert.ok(cycleData.report.cycle.closingDateBR);
 
-    // 9. Resumo diário 07:50 idempotente
+    // 9. Resumo diário 07:50 idempotente (e sem telefone do cliente!)
+    const outboxBeforeBrief = notificationService.getOutboxLog().length;
     const refDate = new Date(`${avail.date}T10:50:00.000Z`); // 07:50 Belém
     const brief1 = await sendDailyWasherBriefings({ referenceDate: refDate, force: false });
     assert.equal(brief1.skipped, false);
     assert.equal(brief1.sentCount, 1);
     assert.equal(brief1.results[0].bookingsCount, 1);
+    const briefMsg = notificationService.getOutboxLog().slice(outboxBeforeBrief)[0];
+    assert.ok(briefMsg);
+    assert.doesNotMatch(briefMsg.body, /98444/);
 
     const brief2 = await sendDailyWasherBriefings({ referenceDate: refDate, force: false });
     assert.equal(brief2.skipped, true);

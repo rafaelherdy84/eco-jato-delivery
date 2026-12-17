@@ -300,8 +300,6 @@
     const isHighlighted = state.highlightOs && b.ID_OS === state.highlightOs;
 
     const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(b.Endereco || '')}`;
-    const waDigits = String(b.Cliente_Whats || '').replace(/\D/g, '');
-    const waUrl = waDigits ? `https://wa.me/${waDigits}` : '';
 
     const fieldExtrasHtml =
       b.fieldExtras && b.fieldExtras.length > 0
@@ -358,9 +356,9 @@
         <div class="os-quick-links">
           <a href="${escapeHtml(mapsUrl)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm">🗺️ Abrir Mapa</a>
           ${
-            waUrl
-              ? `<a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener" class="btn btn-outline btn-sm">💬 WhatsApp Cliente</a>`
-              : `<button type="button" class="btn btn-outline btn-sm" disabled>💬 Sem WhatsApp</button>`
+            !isCompleted
+              ? `<button type="button" class="btn btn-outline btn-sm" data-notify-arrival="${escapeHtml(b.ID_OS)}">🔔 Avisar Chegada</button>`
+              : `<button type="button" class="btn btn-outline btn-sm" disabled>✅ Finalizado</button>`
           }
         </div>
 
@@ -560,7 +558,6 @@
     $('extra-modal-error').classList.add('hidden');
     $('extra-select-view').classList.remove('hidden');
     $('extra-pix-result').classList.add('hidden');
-    $('extra-send-wa').checked = true;
 
     $('extra-catalog-list').innerHTML = state.fieldExtrasCatalog
       .map(
@@ -602,9 +599,8 @@
     $('btn-generate-extra-pix').disabled = checked.length === 0;
   }
 
-  function showExtraPixResult(extraCharge, paymentUrl) {
+  function showExtraPixResult(extraCharge, sentWhatsApp = true) {
     state.activeExtraCharge = extraCharge;
-    state.activeExtraUrl = paymentUrl;
 
     $('extra-select-view').classList.add('hidden');
     $('extra-pix-result').classList.remove('hidden');
@@ -615,6 +611,14 @@
     banner.textContent = isPaid
       ? `✅ Extra pago! Comissão de ${formatBRL(extraCharge.comissaoLavador)} creditada!`
       : '⏳ Aguardando pagamento Pix do cliente...';
+
+    const sentNotice = $('extra-sent-notice');
+    sentNotice.classList.toggle('hidden', isPaid);
+    if (!isPaid) {
+      sentNotice.innerHTML = sentWhatsApp
+        ? '✅ Link de pagamento + chave Pix oficial enviados pelo <strong>WhatsApp da Eco Jato</strong> direto para o cliente! Ele também pode escanear o QR Code abaixo:'
+        : '📲 Mostre o QR Code abaixo para o cliente escanear ou toque em <strong>Reenviar pelo WhatsApp da Eco Jato</strong>.';
+    }
 
     const qrImg = $('extra-qr-img');
     if (extraCharge.qrCodeBase64) {
@@ -631,6 +635,7 @@
       Total Pix: <strong>${formatBRL(extraCharge.valorTotal)}</strong> • Sua comissão: <strong style="color:#059669;">${formatBRL(extraCharge.comissaoLavador)}</strong>
     `;
 
+    $('btn-resend-extra-wa').classList.toggle('hidden', isPaid);
     $('btn-demo-pay-extra').classList.toggle('hidden', !state.demoMode || isPaid);
 
     stopExtraPolling();
@@ -640,7 +645,7 @@
           const check = await api(`/api/washer/extras/${encodeURIComponent(extraCharge.id)}`);
           if (check.extraCharge?.statusPagamento === 'pago') {
             stopExtraPolling();
-            showExtraPixResult(check.extraCharge, check.paymentUrl || paymentUrl);
+            showExtraPixResult(check.extraCharge, true);
             showToast(`💰 Extra pago! +${formatBRL(check.extraCharge.comissaoLavador)} na sua comissão!`);
             await Promise.all([loadSchedule(), loadCycleReport()]);
           }
@@ -659,7 +664,7 @@
     try {
       const res = await api(`/api/washer/extras/${encodeURIComponent(extraId)}`);
       $('modal-extra-pix').classList.remove('hidden');
-      showExtraPixResult(res.extraCharge, res.paymentUrl);
+      showExtraPixResult(res.extraCharge, true);
     } catch (err) {
       showToast(err.message || 'Erro ao abrir cobrança extra.', 'error');
     }
@@ -806,6 +811,23 @@
         return;
       }
 
+      const arrivalBtn = e.target.closest('[data-notify-arrival]');
+      if (arrivalBtn) {
+        const osCode = arrivalBtn.dataset.notifyArrival;
+        arrivalBtn.disabled = true;
+        try {
+          await api(`/api/washer/os/${encodeURIComponent(osCode)}/notify-arrival`, {
+            method: 'POST',
+          });
+          showToast('🔔 Cliente avisado pelo WhatsApp oficial da Eco Jato que você chegou!');
+        } catch (err) {
+          showToast(err.message || 'Não foi possível avisar chegada agora.', 'error');
+        } finally {
+          arrivalBtn.disabled = false;
+        }
+        return;
+      }
+
       const statusBtn = e.target.closest('[data-os-action]');
       if (statusBtn) {
         const osCode = statusBtn.dataset.os;
@@ -882,7 +904,7 @@
 
       const btn = $('btn-generate-extra-pix');
       btn.disabled = true;
-      btn.textContent = '⏳ Gerando Pix...';
+      btn.textContent = '⏳ Gerando e enviando pela Eco Jato...';
       try {
         const res = await api(
           `/api/washer/os/${encodeURIComponent(state.activeExtraOs.ID_OS)}/extras`,
@@ -890,15 +912,14 @@
             method: 'POST',
             body: JSON.stringify({
               extras: selectedIds,
-              sendToCustomerWhatsApp: $('extra-send-wa').checked,
             }),
           }
         );
-        showExtraPixResult(res.extraCharge, res.paymentUrl);
+        showExtraPixResult(res.extraCharge, Boolean(res.sentWhatsApp));
         showToast(
           res.sentWhatsApp
-            ? 'Pix gerado e enviado no WhatsApp do cliente!'
-            : 'Pix gerado! Mostre o QR Code ou envie o link.'
+            ? '📲 Pix oficial enviado do WhatsApp da Eco Jato para o cliente!'
+            : 'Pix gerado! Mostre o QR Code ou toque em Reenviar pela Eco Jato.'
         );
         await Promise.all([loadSchedule(), loadCycleReport()]);
       } catch (err) {
@@ -906,31 +927,23 @@
         $('extra-modal-error').classList.remove('hidden');
       } finally {
         btn.disabled = false;
-        btn.textContent = '⚡ Gerar Link & QR Code Pix';
+        btn.textContent = '⚡ Gerar Pix e Enviar pela Eco Jato';
       }
-    });
-
-    $('btn-copy-extra-pix').addEventListener('click', async () => {
-      if (!state.activeExtraCharge?.pixCopiaCola) return;
-      await navigator.clipboard.writeText(state.activeExtraCharge.pixCopiaCola);
-      showToast('Código Pix Copia e Cola copiado!');
-    });
-
-    $('btn-copy-extra-link').addEventListener('click', async () => {
-      if (!state.activeExtraUrl) return;
-      await navigator.clipboard.writeText(state.activeExtraUrl);
-      showToast('Link de pagamento copiado!');
     });
 
     $('btn-resend-extra-wa').addEventListener('click', async () => {
       if (!state.activeExtraCharge?.id) return;
+      const btn = $('btn-resend-extra-wa');
+      btn.disabled = true;
       try {
         await api(`/api/washer/extras/${encodeURIComponent(state.activeExtraCharge.id)}/send-whatsapp`, {
           method: 'POST',
         });
-        showToast('📲 Link + Pix enviado no WhatsApp do cliente!');
+        showToast('📲 Link + Pix reenviados pelo WhatsApp oficial da Eco Jato!');
       } catch (err) {
-        showToast(err.message || 'Falha ao enviar no WhatsApp.', 'error');
+        showToast(err.message || 'Falha ao reenviar pelo WhatsApp da Eco Jato.', 'error');
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -941,7 +954,7 @@
           `/api/demo/confirm-extra-pix/${encodeURIComponent(state.activeExtraCharge.id)}`,
           { method: 'POST' }
         );
-        showExtraPixResult(res.extraCharge, state.activeExtraUrl);
+        showExtraPixResult(res.extraCharge, true);
         showToast(`💰 Extra pago! +${formatBRL(res.extraCharge.comissaoLavador)} creditados!`);
         await Promise.all([loadSchedule(), loadCycleReport()]);
       } catch (err) {
