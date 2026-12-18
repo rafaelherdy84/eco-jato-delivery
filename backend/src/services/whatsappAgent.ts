@@ -14,6 +14,8 @@ import {
 import {
   sheetsService,
   type CustomerProfile,
+  type OperationalSettings,
+  type PaymentMode,
   type SlotAvailabilityResult,
 } from './sheetsService.js';
 import { createBookingWithPix } from './bookingOrchestrator.js';
@@ -126,6 +128,11 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: 'Código de cupom válido (opcional).',
         },
+        forma_pagamento: {
+          type: Type.STRING,
+          description:
+            'Modalidade de pagamento escolhida: "antes_servico" (PADRÃO — agenda sem pagar agora e recebe o Pix oficial antes de iniciar o serviço), "apos_lavagem" (exclusivo 1ª lavagem de novos clientes quando habilitado — paga via Pix oficial só após concluir) ou "antecipado" (cliente prefere pagar o Pix agora).',
+        },
       },
       required: ['dados_cliente', 'servico', 'data', 'horario'],
     },
@@ -189,6 +196,8 @@ export function buildSalesSystemPrompt(params: {
   referenceDate?: Date;
   upcomingAvailability?: SlotAvailabilityResult[];
   customerProfile?: CustomerProfile | null;
+  settings?: OperationalSettings;
+  isNewCustomer?: boolean;
 }): string {
   const nowBelem = getBelemNow(params.referenceDate || new Date());
   const tomorrowIso = addDaysToIsoDate(nowBelem.isoDate, 1);
@@ -282,12 +291,26 @@ ${extrasList}
 4. *Quebra de Objeções:*
    - *"Está caro / no lava-jato perto de casa é mais barato"* → Mostre o custo-benefício real: economia de tempo e combustível, zero fila e espera, lavagem na porta de casa ou do trabalho, produtos automotivos de alta linha (Vonixx e Cadillac) e lavagem técnica segura sem riscar a pintura.
    - *"Moro em prédio / condomínio"* → Tranquilize explicando que atendemos diariamente em condomínios de Belém e Ananindeua na área de lavagem ou garagem autorizada, bastando confirmar ponto de água e tomada 110V.
-5. *Fechamento e Pagamento Pix:*
+5. *Fechamento e Formas de Pagamento (MUITO IMPORTANTE!):*
    - Antes de sugerir qualquer dia ou horário, consulte a AGENDA REAL acima (e use \`consultar_horarios_disponiveis\` se for uma data mais distante).
    - Se o cliente tiver cupom, valide com \`validar_cupom\`.
    - Colete de forma leve os dados que ainda faltarem: *Nome Completo*, *Endereço completo* (rua, número, bairro, condomínio/complemento), *Data livre*, *Horário livre* e *Placa* (e confirme o ponto de água + tomada 110V).
+   - *CONDIÇÕES OFICIAIS DE PAGAMENTO:*
+     ${
+       params.settings?.allowBookingWithoutPrepayment !== false
+         ? `- *PADRÃO (Agendar sem pagar na hora — \`forma_pagamento: "antes_servico"\`):* o cliente NÃO precisa pagar nada agora para reservar o horário! O Pix oficial da Eco Jato é enviado aqui mesmo no WhatsApp pouco antes de iniciarmos o serviço.`
+         : `- Pagamento via Pix antecipado (\`forma_pagamento: "antecipado"\`).`
+     }
+     ${
+       params.settings?.allowPostpaidForNewCustomers !== false && params.isNewCustomer !== false
+         ? `- *BENEFÍCIO EXCLUSIVO CLIENTE NOVO (1ª Lavagem — \`forma_pagamento: "apos_lavagem"\`):* como é a primeira lavagem deste cliente, você pode oferecer a tranquilidade de *pagar via Pix oficial SOMENTE APÓS a lavagem concluída* (excelente argumento caso o cliente demonstre dúvida ou receio de pagar antes!).`
+         : `- Cliente recorrente ou pós-pago desativado: NÃO ofereça pagamento após a lavagem (\`apos_lavagem\`).`
+     }
+     - Se o cliente disser explicitamente que quer já deixar pago agora via Pix, use \`forma_pagamento: "antecipado"\`. Caso contrário, use \`"antes_servico"\` (ou \`"apos_lavagem"\` se cliente novo escolher pagar após a lavagem).
    - Assim que tudo estiver confirmado, chame \`criar_agendamento_pix\`.
-   - IMPORTANTE sobre o Pix: Quando \`criar_agendamento_pix\` retornar sucesso, envie o resumo elegante do pedido + os dados do lavador (ex: nome e moto) e avise que o código *Pix Copia e Cola* está na mensagem seguinte. *NÃO cole o código Pix dentro do texto do resumo*, pois o sistema enviará o código Pix automaticamente em uma mensagem isolada logo após sua resposta para facilitar o cliente tocar em copiar no celular!`;
+   - IMPORTANTE sobre a resposta pós-agendamento:
+     - Se \`pix_enviado_em_mensagem_separada\` for \`true\` (pagamento antecipado), avise que o código *Pix Copia e Cola* segue logo abaixo (NÃO cole o código dentro do resumo).
+     - Se \`pix_enviado_em_mensagem_separada\` for \`false\` (agendado sem pagar na hora ou pós-pago), confirme claramente que o horário já está reservado e diga quando o Pix oficial chegará aqui no WhatsApp da Eco Jato!`;
 }
 
 function splitIntoBubbles(text: string): string[] {
@@ -426,6 +449,17 @@ export class WhatsAppAgentService {
 
       if (name === 'criar_agendamento_pix') {
         const dados = args.dados_cliente || {};
+        const settings = await sheetsService.getOperationalSettings();
+        const rawMode = String(args.forma_pagamento || '').trim().toLowerCase();
+        const paymentMode: PaymentMode =
+          rawMode === 'antecipado'
+            ? 'antecipado'
+            : rawMode === 'apos_lavagem'
+              ? 'apos_lavagem'
+              : settings.allowBookingWithoutPrepayment
+                ? 'antes_servico'
+                : 'antecipado';
+
         const booking = await createBookingWithPix({
           clienteNome: String(dados.nome || ''),
           clienteWhats: String(dados.whatsapp || customerPhone),
@@ -437,16 +471,19 @@ export class WhatsAppAgentService {
           data: String(args.data || ''),
           horario: String(args.horario || ''),
           cupom: args.cupom ? String(args.cupom) : undefined,
+          paymentMode,
         });
 
         const washerFullName = `${booking.washer.Nome} ${booking.washer.Sobrenome}`.trim();
+        const hasImmediatePix = Boolean(booking.pix?.pixCopiaCola);
         return {
-          isolatedPixCode: booking.pix.pixCopiaCola,
+          isolatedPixCode: booking.pix?.pixCopiaCola,
           osCode: booking.osCode,
           responsePayload: {
             ok: true,
             os_code: booking.osCode,
             reutilizou_pedido_existente: booking.reusedExisting,
+            forma_pagamento: booking.paymentMode,
             data_br: formatISOToBR(booking.record.Data_Servico),
             horario: booking.record.Horario,
             servico: booking.record.Servico,
@@ -460,9 +497,12 @@ export class WhatsAppAgentService {
               moto: `${booking.washer.Moto_Modelo} ${booking.washer.Cor}`.trim(),
               placa: booking.washer.Placa,
             },
-            pix_enviado_em_mensagem_separada: true,
-            instrucao_agente:
-              'Apresente o resumo elegante do pedido com os dados do lavador e informe que o código Pix Copia e Cola seguirá logo abaixo em uma mensagem separada. NÃO escreva o código Pix na sua mensagem.',
+            pix_enviado_em_mensagem_separada: hasImmediatePix,
+            instrucao_agente: hasImmediatePix
+              ? 'Apresente o resumo elegante do pedido com os dados do lavador e informe que o código Pix Copia e Cola seguirá logo abaixo em uma mensagem separada. NÃO escreva o código Pix na sua mensagem.'
+              : booking.paymentMode === 'apos_lavagem'
+                ? 'Confirme que o horário já está reservado SEM pagamento agora (1ª lavagem pós-paga) e que o Pix oficial da Eco Jato será enviado aqui somente após concluirmos a lavagem.'
+                : 'Confirme que o horário já está reservado SEM pagamento agora e que o Pix oficial da Eco Jato será enviado aqui pouco antes de iniciarmos o serviço.',
           },
         };
       }
@@ -548,9 +588,11 @@ export class WhatsAppAgentService {
         session.history = session.history.slice(-MAX_HISTORY_MESSAGES);
       }
 
-      const [upcomingAvailability, customerProfile] = await Promise.all([
+      const [upcomingAvailability, customerProfile, settings, isNewCustomer] = await Promise.all([
         sheetsService.consultarProximosDiasDisponiveis(10).catch(() => []),
         sheetsService.findCustomerProfileByPhone(normalizedPhone).catch(() => null),
+        sheetsService.getOperationalSettings().catch(() => undefined),
+        sheetsService.isNewCustomerPhone(normalizedPhone).catch(() => true),
       ]);
 
       const systemInstruction = buildSalesSystemPrompt({
@@ -558,6 +600,8 @@ export class WhatsAppAgentService {
         profileName: session.profileName,
         upcomingAvailability,
         customerProfile,
+        settings,
+        isNewCustomer,
       });
 
       const toolCallsExecuted: string[] = [];

@@ -322,6 +322,28 @@ export interface CommissionCalculation {
   operationalLabel: string;
 }
 
+export type PaymentMode = 'antecipado' | 'antes_servico' | 'apos_lavagem';
+
+export interface OperationalSettings {
+  allowBookingWithoutPrepayment: boolean;
+  allowPostpaidForNewCustomers: boolean;
+  autoChargeOnEnRoute: boolean;
+}
+
+export const DEFAULT_OPERATIONAL_SETTINGS: OperationalSettings = {
+  allowBookingWithoutPrepayment: true,
+  allowPostpaidForNewCustomers: true,
+  autoChargeOnEnRoute: true,
+};
+
+export interface OsPaymentMeta {
+  paymentMode: PaymentMode;
+  paymentUrl?: string;
+  pixCopiaCola?: string;
+  qrCodeBase64?: string;
+  chargeSentAt?: string;
+}
+
 export interface CreateBookingInput {
   clienteNome: string;
   clienteWhats: string;
@@ -335,6 +357,7 @@ export interface CreateBookingInput {
   cupom?: string;
   unidadeMoto?: string;
   mpPaymentId?: string;
+  paymentMode?: PaymentMode;
 }
 
 export interface BookingCreationPreview {
@@ -358,6 +381,8 @@ interface LocalDemoDB {
   osPhotos?: OsPhotoRecord[];
   washerExtraCharges?: WasherExtraChargeRecord[];
   lastDailyBriefingDate?: string;
+  settings?: Partial<OperationalSettings>;
+  osPaymentMeta?: Record<string, OsPaymentMeta>;
 }
 
 const SHEET_TABS = {
@@ -392,6 +417,8 @@ const DEFAULT_DEMO_DB: LocalDemoDB = {
   osPhotos: [],
   washerExtraCharges: [],
   lastDailyBriefingDate: '',
+  settings: { ...DEFAULT_OPERATIONAL_SETTINGS },
+  osPaymentMeta: {},
 };
 
 function parseMoney(value: unknown): number {
@@ -484,6 +511,11 @@ export class SheetsService {
           osPhotos: [...(options.initialDemoData.osPhotos ?? [])],
           washerExtraCharges: [...(options.initialDemoData.washerExtraCharges ?? [])],
           lastDailyBriefingDate: options.initialDemoData.lastDailyBriefingDate ?? '',
+          settings: {
+            ...DEFAULT_OPERATIONAL_SETTINGS,
+            ...(options.initialDemoData.settings ?? {}),
+          },
+          osPaymentMeta: { ...(options.initialDemoData.osPaymentMeta ?? {}) },
         };
       }
     }
@@ -557,6 +589,11 @@ export class SheetsService {
           osPhotos: parsed.osPhotos || [],
           washerExtraCharges: parsed.washerExtraCharges || [],
           lastDailyBriefingDate: parsed.lastDailyBriefingDate || '',
+          settings: {
+            ...DEFAULT_OPERATIONAL_SETTINGS,
+            ...(parsed.settings || {}),
+          },
+          osPaymentMeta: parsed.osPaymentMeta || {},
         };
       }
     } catch (error) {
@@ -969,11 +1006,8 @@ export class SheetsService {
       return false;
     }
 
-    return (
-      CONFIRMED_GOAL_STATUSES.has(payStatus) ||
-      payStatus === 'approved' ||
-      CONFIRMED_GOAL_STATUSES.has(osStatus)
-    );
+    // Só contabiliza faturamento confirmado e Meta 50 quando o pagamento Pix estiver efetivamente pago!
+    return payStatus === 'pago' || payStatus === 'approved';
   }
 
   public async calculateCommissionForWash(params: {
@@ -1149,18 +1183,43 @@ export class SheetsService {
 
     const normalizedWhats = normalizePhoneBR(input.clienteWhats);
     const normalizedPlaca = input.placa.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    const paymentMode: PaymentMode =
+      input.paymentMode === 'antes_servico' || input.paymentMode === 'apos_lavagem'
+        ? input.paymentMode
+        : 'antecipado';
 
     return this.withLock(`slot:${dataIso}:${horario}`, async () => {
-      // Anti-duplicity: check if same customer + date + slot + plate already has an active pending OS
+      const settings = await this.getOperationalSettings();
+      if (paymentMode === 'antes_servico' && !settings.allowBookingWithoutPrepayment) {
+        throw new Error(
+          'O agendamento sem pagamento antecipado está desativado no momento. Escolha pagar via Pix agora.'
+        );
+      }
+      if (paymentMode === 'apos_lavagem') {
+        if (!settings.allowPostpaidForNewCustomers) {
+          throw new Error(
+            'O pagamento após a lavagem está desativado no momento. Escolha "Pagar antes de iniciar" ou "Pagar agora via Pix".'
+          );
+        }
+        const eligibleNewCustomer = await this.isNewCustomerPhone(normalizedWhats);
+        if (!eligibleNewCustomer) {
+          throw new Error(
+            'O pagamento após a lavagem é exclusivo para a 1ª lavagem de novos clientes. Você pode agendar sem pagar agora e receber o Pix antes de iniciar!'
+          );
+        }
+      }
+
+      // Anti-duplicity: check if same customer + date + slot + plate already has an active unpaid OS
       const existingList = await this.listAgendamentos();
+      const unpaidStatuses = new Set(['aguardando_pagamento', 'pendente_no_local', 'pos_pago_pendente']);
       const duplicatePending = existingList.find(
         (item) =>
           item.Data_Servico === dataIso &&
           item.Horario === horario &&
-          normalizePhoneBR(item.Cliente_Whats) === normalizedWhats &&
+          phonesMatchBR(item.Cliente_Whats, normalizedWhats) &&
           item.Placa.replace(/[^A-Z0-9]/g, '') === normalizedPlaca.replace(/[^A-Z0-9]/g, '') &&
-          item.Status_Pagamento === 'aguardando_pagamento' &&
-          !INACTIVE_BOOKING_STATUSES.has(item.Status_OS)
+          unpaidStatuses.has(item.Status_Pagamento.toLowerCase()) &&
+          !INACTIVE_BOOKING_STATUSES.has(item.Status_OS.toLowerCase())
       );
 
       if (duplicatePending) {
@@ -1202,6 +1261,15 @@ export class SheetsService {
       const preview = await this.prepareBooking(input, referenceDate);
       const nowBelem = getBelemNow(referenceDate);
 
+      const initialPaymentStatus =
+        paymentMode === 'apos_lavagem'
+          ? 'pos_pago_pendente'
+          : paymentMode === 'antes_servico'
+            ? 'pendente_no_local'
+            : 'aguardando_pagamento';
+      const initialOsStatus =
+        paymentMode === 'antecipado' ? 'aguardando_pagamento' : 'confirmado';
+
       const record: AgendamentoRecord = {
         ID_OS: this.generateOsId(referenceDate),
         Data_Criacao: nowBelem.isoDateTime,
@@ -1214,16 +1282,17 @@ export class SheetsService {
         Placa: normalizedPlaca,
         Servico: preview.baseService.officialName,
         Valor_Total: preview.valorFinal,
-        Status_Pagamento: 'aguardando_pagamento',
+        Status_Pagamento: initialPaymentStatus,
         Unidade_Moto: preview.washer.ID_Moto,
-        Comissao_Lavador: preview.commission.recordedCommission,
-        Status_OS: 'aguardando_pagamento',
+        Comissao_Lavador: paymentMode === 'antecipado' ? preview.commission.recordedCommission : 0,
+        Status_OS: initialOsStatus,
         MP_Payment_ID: input.mpPaymentId || '',
         Cupom_Aplicado: preview.cupomAplicado,
         Extras_Adicionais: preview.extraServices.map((e) => e.officialName).join(', '),
       };
 
       await this.appendAgendamento(record);
+      await this.setOsPaymentMeta(record.ID_OS, { paymentMode });
       return { record, preview, reusedExisting: false };
     });
   }
@@ -1306,6 +1375,7 @@ export class SheetsService {
     mpPaymentId?: string;
   }): Promise<{
     alreadyConfirmed: boolean;
+    wasAlreadyScheduled: boolean;
     record: AgendamentoRecord;
     commission: CommissionCalculation;
     washer: LavadorRecord;
@@ -1346,9 +1416,10 @@ export class SheetsService {
       const washer =
         washers.find((w) => w.ID_Moto === current.Unidade_Moto) || washers[0];
 
-      const alreadyConfirmed =
-        current.Status_Pagamento === 'pago' ||
-        CONFIRMED_GOAL_STATUSES.has(current.Status_OS);
+      const payLower = current.Status_Pagamento.toLowerCase();
+      const osLower = current.Status_OS.toLowerCase();
+      const alreadyConfirmed = payLower === 'pago' || payLower === 'approved';
+      const wasAlreadyScheduled = osLower !== 'aguardando_pagamento';
 
       const commission = await this.calculateCommissionForWash({
         dataServicoIso: current.Data_Servico,
@@ -1361,21 +1432,29 @@ export class SheetsService {
       if (alreadyConfirmed) {
         return {
           alreadyConfirmed: true,
+          wasAlreadyScheduled,
           record: current,
           commission,
           washer,
         };
       }
 
+      // Se a OS já está em deslocamento ou concluída (pós-pago / no local), preserva Status_OS!
+      const nextOsStatus =
+        osLower === 'em_deslocamento' || osLower === 'concluido'
+          ? current.Status_OS
+          : 'confirmado';
+
       const updated = await this.updateAgendamento(current.ID_OS, {
         Status_Pagamento: 'pago',
-        Status_OS: 'confirmado',
+        Status_OS: nextOsStatus,
         Comissao_Lavador: commission.recordedCommission,
         MP_Payment_ID: params.mpPaymentId ? String(params.mpPaymentId) : current.MP_Payment_ID,
       });
 
       return {
         alreadyConfirmed: false,
+        wasAlreadyScheduled,
         record: updated,
         commission,
         washer,
@@ -1777,6 +1856,105 @@ export class SheetsService {
         washer,
       };
     });
+  }
+
+  // ===========================================================================
+  // Configurações Operacionais (Pagamento sem antecipação & Pós-pago novos clientes)
+  // ===========================================================================
+
+  public async getOperationalSettings(): Promise<OperationalSettings> {
+    const db = this.loadDemoDb();
+    return {
+      ...DEFAULT_OPERATIONAL_SETTINGS,
+      ...(db.settings || {}),
+    };
+  }
+
+  public async updateOperationalSettings(
+    patch: Partial<OperationalSettings>
+  ): Promise<OperationalSettings> {
+    return this.withLock('settings:operational', async () => {
+      const db = this.loadDemoDb();
+      const next: OperationalSettings = {
+        ...DEFAULT_OPERATIONAL_SETTINGS,
+        ...(db.settings || {}),
+        ...(typeof patch.allowBookingWithoutPrepayment === 'boolean'
+          ? { allowBookingWithoutPrepayment: patch.allowBookingWithoutPrepayment }
+          : {}),
+        ...(typeof patch.allowPostpaidForNewCustomers === 'boolean'
+          ? { allowPostpaidForNewCustomers: patch.allowPostpaidForNewCustomers }
+          : {}),
+        ...(typeof patch.autoChargeOnEnRoute === 'boolean'
+          ? { autoChargeOnEnRoute: patch.autoChargeOnEnRoute }
+          : {}),
+      };
+      db.settings = next;
+      this.saveDemoDb(db);
+      return next;
+    });
+  }
+
+  public async getOsPaymentMeta(osCode: string): Promise<OsPaymentMeta | null> {
+    const db = this.loadDemoDb();
+    const key = osCode.trim().toUpperCase();
+    return db.osPaymentMeta?.[key] || null;
+  }
+
+  public async setOsPaymentMeta(
+    osCode: string,
+    patch: Partial<OsPaymentMeta>
+  ): Promise<OsPaymentMeta> {
+    const key = osCode.trim().toUpperCase();
+    return this.withLock(`osmeta:${key}`, async () => {
+      const db = this.loadDemoDb();
+      const existing = db.osPaymentMeta?.[key] || { paymentMode: 'antecipado' as PaymentMode };
+      const updated: OsPaymentMeta = {
+        ...existing,
+        ...patch,
+      };
+      db.osPaymentMeta = {
+        ...(db.osPaymentMeta || {}),
+        [key]: updated,
+      };
+      this.saveDemoDb(db);
+      return updated;
+    });
+  }
+
+  public inferPaymentMode(
+    record: AgendamentoRecord,
+    meta?: OsPaymentMeta | null
+  ): PaymentMode {
+    if (meta?.paymentMode) return meta.paymentMode;
+    const pay = (record.Status_Pagamento || '').toLowerCase();
+    if (pay === 'pos_pago_pendente') return 'apos_lavagem';
+    if (pay === 'pendente_no_local') return 'antes_servico';
+    return 'antecipado';
+  }
+
+  /**
+   * Retorna true se o telefone pertence a um cliente NOVO (nenhuma lavagem anterior paga/confirmada/concluída).
+   */
+  public async isNewCustomerPhone(phoneRaw: string): Promise<boolean> {
+    const cleaned = normalizePhoneBR(phoneRaw);
+    if (!cleaned) return true;
+    const all = await this.listAgendamentos();
+    const hasPriorActiveOrPaid = all.some((a) => {
+      if (!phonesMatchBR(a.Cliente_Whats, cleaned)) return false;
+      const osLower = (a.Status_OS || '').toLowerCase();
+      const payLower = (a.Status_Pagamento || '').toLowerCase();
+      if (INACTIVE_BOOKING_STATUSES.has(osLower) || INACTIVE_BOOKING_STATUSES.has(payLower)) {
+        return false;
+      }
+      return (
+        payLower === 'pago' ||
+        payLower === 'approved' ||
+        osLower === 'confirmado' ||
+        osLower === 'em_deslocamento' ||
+        osLower === 'concluido'
+      );
+    });
+    return !hasPriorActiveOrPaid;
   }
 
   // ===========================================================================
@@ -2429,7 +2607,9 @@ export class SheetsService {
 
     const isConfirmed = (a: AgendamentoRecord) => this.isConfirmedForMonthlyGoal(a);
     const isPending = (a: AgendamentoRecord) =>
-      a.Status_Pagamento.toLowerCase() === 'aguardando_pagamento' &&
+      (a.Status_Pagamento.toLowerCase() === 'aguardando_pagamento' ||
+        a.Status_Pagamento.toLowerCase() === 'pendente_no_local' ||
+        a.Status_Pagamento.toLowerCase() === 'pos_pago_pendente') &&
       !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase());
     const isCancelled = (a: AgendamentoRecord) =>
       INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) ||
@@ -2480,7 +2660,12 @@ export class SheetsService {
 
     const staleThresholdMs = referenceDate.getTime() - 30 * 60 * 1000;
     const pendentesExpiradosCount = agendamentos.filter((a) => {
-      if (!isPending(a)) return false;
+      if (
+        a.Status_Pagamento.toLowerCase() !== 'aguardando_pagamento' ||
+        a.Status_OS.toLowerCase() !== 'aguardando_pagamento'
+      ) {
+        return false;
+      }
       const ms = this.parseBelemDateTimeMs(a.Data_Criacao);
       return ms !== null && ms <= staleThresholdMs;
     }).length;

@@ -332,3 +332,218 @@ test('Ecossistema Completo do Lavador: Login OTP/Magic, 4+4 Fotos Obrigatórias,
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('Agendar sem pagar (cobrança automática ao sair/chegar) + Pós-pago exclusivo novos clientes (chave /admin)', async () => {
+  const prevDbPath = sheetsService.getDemoDbPath();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecojato-deferred-test-'));
+  const tempDbFile = path.join(tempDir, 'demo-db.json');
+  sheetsService.setDemoDbPath(tempDbFile);
+
+  const app = createApp({ basePath: '/ecojato' });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}/ecojato`;
+
+    // Login lavador (magic) & admin
+    const magicToken = signWasherMagicToken('MOTO-01');
+    const washerAuth = (await fetch(`${base}/api/washer/auth/magic?w=${encodeURIComponent(magicToken)}`).then((r) =>
+      r.json()
+    )) as { token: string };
+    const washerHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${washerAuth.token}`,
+    };
+
+    const adminLogin = (await fetch(`${base}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: process.env.ADMIN_PASSWORD || 'ecojato2026' }),
+    }).then((r) => r.json())) as { token: string };
+    const adminHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminLogin.token}`,
+    };
+
+    const avail = (await fetch(`${base}/api/availability?date=amanha`).then((r) => r.json())) as Record<
+      string,
+      any
+    >;
+
+    // 1. Cliente agenda SEM PAGAR agora (paymentMode: antes_servico)
+    const deferredRes = await fetch(`${base}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clienteNome: 'Camila Duarte',
+        clienteWhats: '(91) 98333-1111',
+        endereco: 'Av. Braz de Aguiar, 200 - Nazaré, Belém',
+        veiculo: 'VW T-Cross Branco',
+        placa: 'QVD-1A22',
+        servico: 'Lavagem Padrão + Aspiração + Cera – SUV / Picape',
+        extras: [],
+        data: avail.date,
+        horario: avail.availableSlots[0],
+        paymentMode: 'antes_servico',
+      }),
+    });
+    assert.equal(deferredRes.status, 201);
+    const deferred = (await deferredRes.json()) as Record<string, any>;
+    assert.equal(deferred.paymentMode, 'antes_servico');
+    assert.equal(deferred.pix, null);
+    assert.equal(deferred.booking.Status_OS, 'confirmado');
+    assert.equal(deferred.booking.Status_Pagamento, 'pendente_no_local');
+
+    // Ainda não deve contar como lavagem paga na Meta 50!
+    const cycleBeforePay = (await fetch(`${base}/api/washer/cycle`, { headers: washerHeaders }).then((r) =>
+      r.json()
+    )) as Record<string, any>;
+    assert.equal(cycleBeforePay.report.confirmedWashesCount, 0);
+
+    // 2. Lavador clica em "A Caminho" -> Eco Jato dispara Pix oficial automaticamente pelo WhatsApp!
+    const outboxBeforeEnRoute = notificationService.getOutboxLog().length;
+    const enRouteRes = await fetch(`${base}/api/washer/os/${encodeURIComponent(deferred.osCode)}/status`, {
+      method: 'POST',
+      headers: washerHeaders,
+      body: JSON.stringify({ status: 'em_deslocamento' }),
+    });
+    assert.equal(enRouteRes.status, 200);
+    const enRoute = (await enRouteRes.json()) as Record<string, any>;
+    assert.equal(enRoute.chargeSent, true);
+
+    const enRouteMsgs = notificationService
+      .getOutboxLog()
+      .slice(outboxBeforeEnRoute)
+      .filter((m) => m.channel === 'whatsapp' && m.to === '5591983331111');
+    assert.ok(enRouteMsgs.some((m) => m.body.includes(`/pagar/${deferred.osCode}`)));
+    assert.ok(enRouteMsgs.some((m) => m.body.includes('ECO JATO DELIVERY')));
+
+    // Página pública /pagar/:osCode e API respondem 200
+    const payHtmlRes = await fetch(`${base}/pagar/${encodeURIComponent(deferred.osCode)}`);
+    assert.equal(payHtmlRes.status, 200);
+    const payApiRes = await fetch(`${base}/api/public/bookings/${encodeURIComponent(deferred.osCode)}/payment`);
+    assert.equal(payApiRes.status, 200);
+    const payApi = (await payApiRes.json()) as Record<string, any>;
+    assert.equal(payApi.booking.valorTotal, 130);
+    assert.ok(payApi.booking.pixCopiaCola.length > 20);
+
+    // 3. Cliente paga Pix -> Status_Pagamento vira pago, preserva em_deslocamento, e conta na Meta 50!
+    const confirmPay = await fetch(`${base}/api/demo/confirm-pix/${encodeURIComponent(deferred.osCode)}`, {
+      method: 'POST',
+    });
+    assert.equal(confirmPay.status, 200);
+    const confirmPayData = (await confirmPay.json()) as Record<string, any>;
+    assert.equal(confirmPayData.record.Status_Pagamento, 'pago');
+    assert.equal(confirmPayData.record.Status_OS, 'em_deslocamento');
+
+    // 4. Camila (agora cliente recorrente!) tenta apos_lavagem -> bloqueado!
+    const returningPostpaid = await fetch(`${base}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clienteNome: 'Camila Duarte',
+        clienteWhats: '(91) 98333-1111',
+        endereco: 'Av. Braz de Aguiar, 200 - Nazaré, Belém',
+        veiculo: 'VW T-Cross Branco',
+        placa: 'QVD-1A22',
+        servico: 'Lavagem Padrão + Aspiração – SUV / Picape',
+        data: avail.date,
+        horario: avail.availableSlots[1],
+        paymentMode: 'apos_lavagem',
+      }),
+    });
+    assert.equal(returningPostpaid.status, 400);
+
+    // 5. Novo cliente (Diego) escolhe pagar APÓS a lavagem (1ª lavagem!)
+    const eligNew = (await fetch(`${base}/api/customers/eligibility?phone=91987772222`).then((r) =>
+      r.json()
+    )) as Record<string, any>;
+    assert.equal(eligNew.postpaidEligible, true);
+
+    const postpaidRes = await fetch(`${base}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clienteNome: 'Diego Nogueira',
+        clienteWhats: '(91) 98777-2222',
+        endereco: 'Rua dos Mundurucus, 1500 - Batista Campos, Belém',
+        veiculo: 'Onix Prata',
+        placa: 'QVE-9B88',
+        servico: 'Lavagem Padrão + Aspiração – Hatch / Sedan',
+        data: avail.date,
+        horario: avail.availableSlots[1],
+        paymentMode: 'apos_lavagem',
+      }),
+    });
+    assert.equal(postpaidRes.status, 201);
+    const postpaid = (await postpaidRes.json()) as Record<string, any>;
+    assert.equal(postpaid.booking.Status_Pagamento, 'pos_pago_pendente');
+
+    // Ao sair a caminho no pós-pago, NÃO cobra antes!
+    const enRoutePost = (await fetch(`${base}/api/washer/os/${encodeURIComponent(postpaid.osCode)}/status`, {
+      method: 'POST',
+      headers: washerHeaders,
+      body: JSON.stringify({ status: 'em_deslocamento' }),
+    }).then((r) => r.json())) as Record<string, any>;
+    assert.equal(enRoutePost.chargeSent, false);
+
+    // Sobe 4 fotos antes + 4 depois e conclui -> dispara Pix oficial pós-lavagem automaticamente!
+    for (let i = 0; i < 4; i += 1) {
+      await fetch(`${base}/api/washer/os/${encodeURIComponent(postpaid.osCode)}/photos`, {
+        method: 'POST',
+        headers: washerHeaders,
+        body: JSON.stringify({ stage: 'before', imageDataUrl: TINY_PNG_DATA_URL }),
+      });
+      await fetch(`${base}/api/washer/os/${encodeURIComponent(postpaid.osCode)}/photos`, {
+        method: 'POST',
+        headers: washerHeaders,
+        body: JSON.stringify({ stage: 'after', imageDataUrl: TINY_PNG_DATA_URL }),
+      });
+    }
+
+    const outboxBeforePostComplete = notificationService.getOutboxLog().length;
+    const completePost = (await fetch(`${base}/api/washer/os/${encodeURIComponent(postpaid.osCode)}/status`, {
+      method: 'POST',
+      headers: washerHeaders,
+      body: JSON.stringify({ status: 'concluido' }),
+    }).then((r) => r.json())) as Record<string, any>;
+    assert.equal(completePost.chargeSent, true);
+    const postChargeMsgs = notificationService
+      .getOutboxLog()
+      .slice(outboxBeforePostComplete)
+      .filter((m) => m.channel === 'whatsapp' && m.to === '5591987772222');
+    assert.ok(postChargeMsgs.some((m) => m.body.includes(`/pagar/${postpaid.osCode}`)));
+
+    // 6. Gestor desliga a chave de pós-pago no /admin -> novos clientes não podem mais escolher apos_lavagem!
+    const toggleOff = await fetch(`${base}/api/admin/settings`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ allowPostpaidForNewCustomers: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+
+    const blockedPostpaid = await fetch(`${base}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clienteNome: 'Outro Cliente Novo',
+        clienteWhats: '(91) 98666-3333',
+        endereco: 'Av. Gentil Bittencourt, 100 - Belém',
+        veiculo: 'HB20 Cinza',
+        placa: 'QVF-4C55',
+        servico: 'Lavagem Padrão + Aspiração – Hatch / Sedan',
+        data: avail.date,
+        horario: avail.availableSlots[2],
+        paymentMode: 'apos_lavagem',
+      }),
+    });
+    assert.equal(blockedPostpaid.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    sheetsService.setDemoDbPath(prevDbPath);
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

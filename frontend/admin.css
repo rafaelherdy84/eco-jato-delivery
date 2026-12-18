@@ -1,28 +1,28 @@
 :root {
-  --emerald-950: #062b22;
-  --emerald-900: #0a4d3c;
-  --emerald-800: #0d5c4a;
-  --emerald-600: #059669;
-  --emerald-500: #10b981;
-  --emerald-100: #d1fae5;
-  --emerald-50: #edf7f4;
+  --emerald-950: #032b16;
+  --emerald-900: #054a26;
+  --emerald-800: #054a26;
+  --emerald-600: #0891af;
+  --emerald-500: #65a834;
+  --emerald-100: #dff4fa;
+  --emerald-50: #effafc;
   --amber-100: #fef3c7;
   --amber-600: #d97706;
   --amber-800: #92400e;
-  --blue-100: #dbeafe;
-  --blue-800: #1e40af;
+  --blue-100: #dff4fa;
+  --blue-800: #06738d;
   --red-50: #fef2f2;
   --red-100: #fee2e2;
   --red-600: #dc2626;
   --red-700: #b91c1c;
-  --bg: #f3f7f5;
+  --bg: #f3f9fa;
   --surface: #ffffff;
-  --border: #d9e5e0;
-  --text: #102a24;
-  --text-muted: #56736b;
+  --border: #d5e6ea;
+  --text: #0b291c;
+  --text-muted: #4b6862;
   --radius: 14px;
   --radius-sm: 10px;
-  --shadow: 0 6px 20px rgba(6, 43, 34, 0.06);
+  --shadow: 0 6px 20px rgba(5, 74, 38, 0.06);
   --sidebar-w: 256px;
 }
 
@@ -1467,4 +1467,25 @@ input:focus, select:focus {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.brand-mark {
+  background: #ffffff !important;
+  padding: 4px;
+  border: 1px solid rgba(8, 145, 175, 0.2);
+}
+
+.brand-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
+}
+
+.btn-primary:hover {
+  filter: brightness(1.06);
 }

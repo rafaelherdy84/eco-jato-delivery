@@ -29,6 +29,7 @@ import {
   PhotosRequiredError,
   confirmExtraPaymentAndDispatch,
   createWasherFieldExtraWithPix,
+  generateOrSendBookingCharge,
   handleWasherOperationalAction,
   notifyCustomerWasherArrivedAction,
 } from '../services/bookingOrchestrator.js';
@@ -259,7 +260,7 @@ export function createWasherRouter(): Router {
           !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
       );
 
-      const enrich = (b: (typeof myBookings)[number]) => {
+      const enrich = async (b: (typeof myBookings)[number]) => {
         const photos = allPhotos
           .filter((p) => p.osCode.toUpperCase() === b.ID_OS.toUpperCase())
           .map(formatPhotoForClient);
@@ -268,9 +269,15 @@ export function createWasherRouter(): Router {
         const fieldExtras = allExtras
           .filter((e) => e.osCode.toUpperCase() === b.ID_OS.toUpperCase())
           .map((e) => sanitizeExtraForWasher(e));
+        const payMeta = await sheetsService.getOsPaymentMeta(b.ID_OS);
+        const paymentMode = sheetsService.inferPaymentMode(b, payMeta);
+        const isPaid = b.Status_Pagamento.toLowerCase() === 'pago' || b.Status_Pagamento.toLowerCase() === 'approved';
 
         return {
           ...sanitizeBookingForWasher(b),
+          paymentMode,
+          chargeSentAt: payMeta?.chargeSentAt || null,
+          qrCodeBase64: !isPaid && payMeta?.qrCodeBase64 ? payMeta.qrCodeBase64 : null,
           photos,
           beforePhotosCount: beforePhotos.length,
           afterPhotosCount: afterPhotos.length,
@@ -282,29 +289,35 @@ export function createWasherRouter(): Router {
         };
       };
 
-      const today = myBookings
-        .filter((b) => b.Data_Servico === todayIso)
-        .sort((a, b) => a.Horario.localeCompare(b.Horario))
-        .map(enrich);
+      const today = await Promise.all(
+        myBookings
+          .filter((b) => b.Data_Servico === todayIso)
+          .sort((a, b) => a.Horario.localeCompare(b.Horario))
+          .map(enrich)
+      );
 
-      const upcoming = myBookings
-        .filter((b) => b.Data_Servico > todayIso)
-        .sort((a, b) =>
-          a.Data_Servico === b.Data_Servico
-            ? a.Horario.localeCompare(b.Horario)
-            : a.Data_Servico.localeCompare(b.Data_Servico)
-        )
-        .map(enrich);
+      const upcoming = await Promise.all(
+        myBookings
+          .filter((b) => b.Data_Servico > todayIso)
+          .sort((a, b) =>
+            a.Data_Servico === b.Data_Servico
+              ? a.Horario.localeCompare(b.Horario)
+              : a.Data_Servico.localeCompare(b.Data_Servico)
+          )
+          .map(enrich)
+      );
 
-      const recentPast = myBookings
-        .filter((b) => b.Data_Servico < todayIso)
-        .sort((a, b) =>
-          a.Data_Servico === b.Data_Servico
-            ? b.Horario.localeCompare(a.Horario)
-            : b.Data_Servico.localeCompare(a.Data_Servico)
-        )
-        .slice(0, 10)
-        .map(enrich);
+      const recentPast = await Promise.all(
+        myBookings
+          .filter((b) => b.Data_Servico < todayIso)
+          .sort((a, b) =>
+            a.Data_Servico === b.Data_Servico
+              ? b.Horario.localeCompare(a.Horario)
+              : b.Data_Servico.localeCompare(a.Data_Servico)
+          )
+          .slice(0, 10)
+          .map(enrich)
+      );
 
       res.json({
         todayIso,
@@ -359,11 +372,35 @@ export function createWasherRouter(): Router {
       res.json({
         ok: true,
         sent: result.sent,
+        chargeSent: result.chargeSent,
         osCode: result.record.ID_OS,
       });
     } catch (error) {
       res.status(400).json({
         error: error instanceof Error ? error.message : 'Erro ao avisar chegada ao cliente.',
+      });
+    }
+  });
+
+  router.post('/os/:osCode/send-charge', async (req: Request, res: Response) => {
+    try {
+      const session = getWasherSession(req);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const result = await generateOrSendBookingCharge({
+        osCode,
+        trigger: 'manual',
+        idMoto: session.idMoto,
+      });
+      res.json({
+        ok: true,
+        alreadyPaid: result.alreadyPaid,
+        sentWhatsApp: result.sentWhatsApp,
+        qrCodeBase64: result.pix?.qrCodeBase64 || null,
+        booking: sanitizeBookingForWasher(result.record),
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao enviar cobrança oficial pela Eco Jato.',
       });
     }
   });
@@ -398,6 +435,7 @@ export function createWasherRouter(): Router {
       res.json({
         ok: true,
         changed: result.changed,
+        chargeSent: Boolean(result.chargeSent),
         booking: sanitizeBookingForWasher(result.record),
       });
     } catch (error) {

@@ -3,26 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0D5C4A" />
+  <meta name="theme-color" content="#054A26" />
   <title>Pagamento de Serviço Extra — Eco Jato Delivery</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+  <link rel="apple-touch-icon" href="/assets/logo-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --em-950: #062b22;
-      --em-800: #0d5c4a;
-      --em-600: #109474;
-      --em-50: #f3faf7;
-      --border: #d7e5e0;
-      --ink: #0f2520;
-      --muted: #546e68;
+      --em-950: #032b16;
+      --em-800: #054a26;
+      --em-600: #0891af;
+      --em-50: #effafc;
+      --border: #d5e6ea;
+      --ink: #0b291c;
+      --muted: #4b6862;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: 'Inter', system-ui, sans-serif;
-      background: linear-gradient(160deg, #062b22 0%, #0d5c4a 45%, #eef4f2 45%, #eef4f2 100%);
+      background: linear-gradient(155deg, #054a26 0%, #0891af 46%, #f3f9fa 46%, #f3f9fa 100%);
       min-height: 100vh;
       color: var(--ink);
       padding: 20px 14px 40px;
@@ -34,26 +36,34 @@
       width: 100%;
       max-width: 440px;
       background: #fff;
-      border-radius: 22px;
+      border-radius: 24px;
       padding: 24px 20px;
-      box-shadow: 0 20px 44px rgba(6, 43, 34, 0.18);
+      box-shadow: 0 22px 48px rgba(5, 74, 38, 0.18);
       margin-top: 12px;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 12px;
       margin-bottom: 18px;
     }
     .brand-icon {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: #e5f6f0;
+      width: 50px;
+      height: 50px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      padding: 4px;
       display: grid;
       place-items: center;
-      font-size: 22px;
+      box-shadow: 0 4px 12px rgba(8, 145, 175, 0.12);
     }
+    .brand-icon img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    .aqua-word { color: #0891af; }
     h1 {
       margin: 0;
       font-family: 'Plus Jakarta Sans', sans-serif;
@@ -143,7 +153,7 @@
       padding: 14px 16px;
       border: none;
       border-radius: 12px;
-      background: var(--em-800);
+      background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
       color: #fff;
       font-family: inherit;
       font-size: 15px;
@@ -167,9 +177,9 @@
 <body>
   <main class="checkout-card">
     <div class="brand">
-      <div class="brand-icon">💧</div>
+      <div class="brand-icon"><img src="/assets/logo-icon.png" alt="Eco Jato Delivery" /></div>
       <div>
-        <h1>Eco Jato Delivery</h1>
+        <h1>ECO JATO <span class="aqua-word">DELIVERY</span></h1>
         <p class="subtitle">Pagamento Seguro via Pix • Serviço Extra</p>
       </div>
     </div>

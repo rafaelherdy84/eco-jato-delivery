@@ -334,6 +334,15 @@
       ? '✅ Concluir Lavagem'
       : `🔒 Concluir (faltam ${missingBefore} antes • ${missingAfter} depois)`;
 
+    const payLower = String(b.Status_Pagamento || '').toLowerCase();
+    const isOsPaid = payLower === 'pago' || payLower === 'approved';
+    const isPostpaid = b.paymentMode === 'apos_lavagem' || payLower === 'pos_pago_pendente';
+    const payPillHtml = isOsPaid
+      ? `<span class="status-chip concluido">✅ Pix da OS Pago</span>`
+      : isPostpaid
+        ? `<span class="status-chip em_deslocamento">✨ Pós-pago 1ª lavagem (cobrar ao concluir)</span>`
+        : `<span class="status-chip aguardando_pagamento">💳 Pix pendente (${b.chargeSentAt ? 'cobrança enviada' : 'enviar antes de iniciar'})</span>`;
+
     return `
       <article class="os-card ${isHighlighted ? 'highlighted' : ''}" data-os-card="${escapeHtml(b.ID_OS)}">
         <div class="os-card-top">
@@ -342,6 +351,10 @@
             <span class="os-code-tag">${escapeHtml(b.ID_OS)}</span>
           </div>
           <span class="status-chip ${escapeHtml(b.Status_OS)}">${statusBadgeLabel(b.Status_OS)}</span>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+          ${payPillHtml}
         </div>
 
         <div class="os-info-grid">
@@ -405,7 +418,12 @@
           <div class="os-ops-actions">
             ${
               b.Status_OS === 'confirmado'
-                ? `<button type="button" class="btn btn-sky btn-block" data-os-action="em_deslocamento" data-os="${escapeHtml(b.ID_OS)}">🛵 Avisar Cliente: Estou a Caminho</button>`
+                ? `<button type="button" class="btn btn-sky btn-block" data-os-action="em_deslocamento" data-os="${escapeHtml(b.ID_OS)}">🛵 Avisar Cliente: Estou a Caminho${!isOsPaid && !isPostpaid ? ' (+ Enviar Pix)' : ''}</button>`
+                : ''
+            }
+            ${
+              !isOsPaid && !isPostpaid
+                ? `<button type="button" class="btn btn-primary btn-block" data-send-os-charge="${escapeHtml(b.ID_OS)}">💳 ${b.chargeSentAt ? 'Reenviar' : 'Enviar'} Cobrança Pix pela Eco Jato</button>`
                 : ''
             }
             <button type="button" class="btn btn-outline btn-block" data-open-extra-modal="${escapeHtml(b.ID_OS)}">
@@ -414,11 +432,19 @@
             <button type="button" class="btn ${b.readyToComplete ? 'btn-success' : 'btn-outline'} btn-block"
               data-os-action="concluido" data-os="${escapeHtml(b.ID_OS)}"
               ${b.readyToComplete ? '' : 'data-photos-incomplete="1"'}>
-              ${completeBtnLabel}
+              ${completeBtnLabel}${b.readyToComplete && !isOsPaid ? ' (+ Cobrar Pix)' : ''}
             </button>
           </div>
         `
-            : ''
+            : !isOsPaid
+              ? `
+          <div class="os-ops-actions">
+            <button type="button" class="btn btn-primary btn-block" data-send-os-charge="${escapeHtml(b.ID_OS)}">
+              💳 Reenviar Cobrança Pix Pós-Lavagem pela Eco Jato
+            </button>
+          </div>
+        `
+              : ''
         }
       </article>
     `;
@@ -811,15 +837,42 @@
         return;
       }
 
+      const chargeBtn = e.target.closest('[data-send-os-charge]');
+      if (chargeBtn) {
+        const osCode = chargeBtn.dataset.sendOsCharge;
+        chargeBtn.disabled = true;
+        try {
+          const res = await api(`/api/washer/os/${encodeURIComponent(osCode)}/send-charge`, {
+            method: 'POST',
+          });
+          showToast(
+            res.alreadyPaid
+              ? '✅ Esta OS já foi paga pelo cliente!'
+              : '💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!'
+          );
+          await loadSchedule();
+        } catch (err) {
+          showToast(err.message || 'Erro ao enviar cobrança pela Eco Jato.', 'error');
+        } finally {
+          chargeBtn.disabled = false;
+        }
+        return;
+      }
+
       const arrivalBtn = e.target.closest('[data-notify-arrival]');
       if (arrivalBtn) {
         const osCode = arrivalBtn.dataset.notifyArrival;
         arrivalBtn.disabled = true;
         try {
-          await api(`/api/washer/os/${encodeURIComponent(osCode)}/notify-arrival`, {
+          const res = await api(`/api/washer/os/${encodeURIComponent(osCode)}/notify-arrival`, {
             method: 'POST',
           });
-          showToast('🔔 Cliente avisado pelo WhatsApp oficial da Eco Jato que você chegou!');
+          showToast(
+            res.chargeSent
+              ? '🔔 Chegada avisada + Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!'
+              : '🔔 Cliente avisado pelo WhatsApp oficial da Eco Jato que você chegou!'
+          );
+          await loadSchedule();
         } catch (err) {
           showToast(err.message || 'Não foi possível avisar chegada agora.', 'error');
         } finally {
@@ -844,14 +897,18 @@
         }
         statusBtn.disabled = true;
         try {
-          await api(`/api/washer/os/${encodeURIComponent(osCode)}/status`, {
+          const res = await api(`/api/washer/os/${encodeURIComponent(osCode)}/status`, {
             method: 'POST',
             body: JSON.stringify({ status }),
           });
           showToast(
             status === 'em_deslocamento'
-              ? '🛵 Cliente avisado que você está a caminho!'
-              : '✅ Lavagem concluída e cliente notificado!'
+              ? res.chargeSent
+                ? '🛵 Cliente avisado + Cobrança Pix enviada pelo WhatsApp da Eco Jato!'
+                : '🛵 Cliente avisado que você está a caminho!'
+              : res.chargeSent
+                ? '✅ Lavagem concluída + Pix pós-pago enviado pelo WhatsApp da Eco Jato!'
+                : '✅ Lavagem concluída e cliente notificado!'
           );
           await Promise.all([loadSchedule(), loadCycleReport()]);
         } catch (err) {

@@ -58,6 +58,16 @@
     expirado: '⌛ Expirado',
   };
 
+  const PAYMENT_STATUS_LABELS = {
+    pago: '✅ Pix pago',
+    approved: '✅ Pix pago',
+    pendente_no_local: '💳 Pix antes do serviço',
+    pos_pago_pendente: '✨ Pós-pago (1ª lavagem)',
+    aguardando_pagamento: '⏳ Aguardando Pix',
+    expirado: '⌛ Pix expirado',
+    cancelado: '❌ Cancelado',
+  };
+
   const $ = (id) => document.getElementById(id);
 
   function escapeHtml(val) {
@@ -465,6 +475,14 @@
     if (!analytics) return;
     const { kpis, dailySeries, washerProgress, serviceBreakdown, extraBreakdown } = analytics;
 
+    // Operational payment settings toggles
+    const settings = state.dashboard?.settings;
+    if (settings) {
+      $('setting-allow-deferred').checked = Boolean(settings.allowBookingWithoutPrepayment);
+      $('setting-allow-postpaid-new').checked = Boolean(settings.allowPostpaidForNewCustomers);
+      $('setting-auto-charge-enroute').checked = Boolean(settings.autoChargeOnEnRoute);
+    }
+
     // Stale pending banner
     const staleBanner = $('stale-alert-banner');
     if (kpis.pendentesExpiradosCount > 0) {
@@ -679,7 +697,12 @@
         const waLink = waDigits ? `https://wa.me/${waDigits}` : '';
 
         const actionBtns = [];
-        if (b.Status_OS === 'aguardando_pagamento') {
+        const payLower = String(b.Status_Pagamento || '').toLowerCase();
+        const isPaid = payLower === 'pago' || payLower === 'approved';
+        if (!isPaid && b.Status_OS !== 'cancelado') {
+          actionBtns.push(
+            `<button class="btn btn-outline btn-xs" data-booking-action="send-charge" data-os="${escapeHtml(b.ID_OS)}" title="Enviar link e Pix oficial pelo WhatsApp da Eco Jato">💳 Enviar Pix</button>`
+          );
           actionBtns.push(
             `<button class="btn btn-success btn-xs" data-booking-action="confirm" data-os="${escapeHtml(b.ID_OS)}">⚡ Confirmar Pix</button>`
           );
@@ -741,7 +764,7 @@
             </td>
             <td>
               <div class="cell-main">${formatBRL(b.Valor_Total)}</div>
-              <div class="cell-sub">${escapeHtml(b.Status_Pagamento)}</div>
+              <div class="cell-sub">${escapeHtml(PAYMENT_STATUS_LABELS[payLower] || b.Status_Pagamento)}</div>
             </td>
             <td>
               <span class="status-badge st-${escapeHtml(b.Status_OS)}">${stLabel}</span>
@@ -760,7 +783,17 @@
     if (!booking) return;
 
     try {
-      if (action === 'confirm') {
+      if (action === 'send-charge') {
+        const res = await api(`/api/admin/bookings/${encodeURIComponent(osCode)}/send-charge`, {
+          method: 'POST',
+        });
+        showToast(
+          res.alreadyPaid
+            ? `OS ${osCode} já está paga!`
+            : `💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!`
+        );
+        await loadAllData();
+      } else if (action === 'confirm') {
         if (!confirm(`Confirmar pagamento Pix da OS ${osCode} (${booking.Cliente_Nome}) e disparar Agenda + Notificações?`)) return;
         await api(`/api/admin/bookings/${encodeURIComponent(osCode)}/confirm-payment`, { method: 'POST' });
         showToast(`OS ${osCode} confirmada com sucesso!`);
@@ -1413,9 +1446,31 @@
       loadAllData();
     });
 
-    // Stale Pix buttons
+    // Stale Pix buttons & Payment Settings toggles
     $('overview-expire-stale-btn').addEventListener('click', expireStalePix);
     $('expire-stale-btn').addEventListener('click', expireStalePix);
+    ['setting-allow-deferred', 'setting-allow-postpaid-new', 'setting-auto-charge-enroute'].forEach(
+      (id) => {
+        $(id).addEventListener('change', async () => {
+          try {
+            const payload = {
+              allowBookingWithoutPrepayment: $('setting-allow-deferred').checked,
+              allowPostpaidForNewCustomers: $('setting-allow-postpaid-new').checked,
+              autoChargeOnEnRoute: $('setting-auto-charge-enroute').checked,
+            };
+            const res = await api('/api/admin/settings', {
+              method: 'PATCH',
+              body: JSON.stringify(payload),
+            });
+            if (state.dashboard) state.dashboard.settings = res.settings;
+            showToast('💳 Regras de pagamento atualizadas!');
+          } catch (err) {
+            showToast(err.message || 'Erro ao salvar configuração.', 'error');
+            await loadAllData();
+          }
+        });
+      }
+    );
 
     // Bookings filters & actions
     ['filter-search', 'filter-status', 'filter-washer', 'filter-date'].forEach((id) => {

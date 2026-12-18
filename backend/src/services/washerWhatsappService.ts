@@ -3,6 +3,7 @@ import { getBelemNow } from '../utils/dateNormalizer.js';
 import { buildWasherPortalMagicLink } from '../utils/washerAuth.js';
 import {
   PhotosRequiredError,
+  generateOrSendBookingCharge,
   handleWasherOperationalAction,
   notifyCustomerWasherArrivedAction,
 } from './bookingOrchestrator.js';
@@ -281,10 +282,15 @@ export async function handleWasherIncomingWhatsApp(
             `🔔 *Aviso de chegada enviado pelo WhatsApp oficial da Eco Jato!*`,
             `🧾 OS *${res.record.ID_OS}* — ${res.record.Cliente_Nome}`,
             `📍 ${res.record.Endereco}`,
+            res.chargeSent
+              ? `💳 *Cobrança Pix oficial também foi enviada ao cliente pelo WhatsApp da Eco Jato!*`
+              : ``,
             ``,
             `📲 Enviar fotos / gerar extra oficial no painel:`,
             buildWasherPortalMagicLink(washer.ID_Moto, res.record.ID_OS),
-          ].join('\n'),
+          ]
+            .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+            .join('\n'),
         ],
       };
     } catch (error) {
@@ -293,6 +299,37 @@ export async function handleWasherIncomingWhatsApp(
         bubbles: [error instanceof Error ? error.message : 'Aguarde um momento para avisar novamente.'],
       };
     }
+  }
+
+  // 4.8. Comando: Cobrar / Enviar Pix oficial da OS pela Eco Jato
+  if (/\b(cobrar|cobranca|enviar pix|mandar pix)\b/.test(cmd)) {
+    const targetOs = await resolveActiveOsForWasher(
+      washer.ID_Moto,
+      input.text,
+      ['em_deslocamento', 'confirmado', 'concluido'],
+      todayIso
+    );
+    if (!targetOs) {
+      return {
+        action: 'charge_not_found',
+        bubbles: [
+          `💳 Não encontrei nenhuma OS ativa hoje para enviar cobrança, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
+        ],
+      };
+    }
+    const charge = await generateOrSendBookingCharge({
+      osCode: targetOs.ID_OS,
+      trigger: 'manual',
+      idMoto: washer.ID_Moto,
+    });
+    return {
+      action: charge.alreadyPaid ? 'already_paid' : 'charge_sent',
+      bubbles: [
+        charge.alreadyPaid
+          ? `✅ A OS *${targetOs.ID_OS}* (${targetOs.Cliente_Nome}) já está *PAGA* via Pix!`
+          : `💳 *Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato* para o cliente da OS *${targetOs.ID_OS}* (${formatBRL(targetOs.Valor_Total)})!\n\nAssim que o cliente pagar, aviso você aqui na hora! 📲`,
+      ],
+    };
   }
 
   // 5. Comando: Concluir Serviço (exige 4 fotos antes + 4 fotos depois!)

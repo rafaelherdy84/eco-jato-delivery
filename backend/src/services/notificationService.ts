@@ -10,6 +10,7 @@ import {
   type AgendamentoRecord,
   type CommissionCalculation,
   type LavadorRecord,
+  type PaymentMode,
   type WasherExtraChargeRecord,
 } from './sheetsService.js';
 
@@ -207,6 +208,106 @@ export class NotificationService {
   // Notificações Operacionais para Cliente (WhatsApp)
   // ===========================================================================
 
+  public async notifyCustomerBookingScheduledDeferred(params: {
+    record: AgendamentoRecord;
+    washer: LavadorRecord;
+    paymentMode: PaymentMode;
+  }): Promise<void> {
+    const { record, washer, paymentMode } = params;
+    const washerName = `${washer.Nome} ${washer.Sobrenome}`.trim();
+    const extrasLine = record.Extras_Adicionais
+      ? `\n✨ *Extras:* ${record.Extras_Adicionais}`
+      : '';
+    const paymentNote =
+      paymentMode === 'apos_lavagem'
+        ? `✨ *1ª Lavagem com Pagamento Posterior:* você *não paga nada agora* — enviaremos o Pix oficial da Eco Jato aqui neste WhatsApp *somente após concluirmos a lavagem*!`
+        : `💳 *Pagamento:* você *não precisa pagar agora*! Enviaremos o Pix oficial da Eco Jato aqui neste WhatsApp pouco antes de iniciar o atendimento.`;
+
+    const message = [
+      `✅ *Agendamento confirmado, ${record.Cliente_Nome}!*`,
+      ``,
+      `Seu horário na *Eco Jato Delivery* já está reservado:`,
+      `🧾 *OS:* ${record.ID_OS}`,
+      `📅 *Data:* ${formatISOToBR(record.Data_Servico)} às *${record.Horario}*`,
+      `🚗 *Veículo:* ${record.Veiculo} (${record.Placa})`,
+      `🧼 *Serviço:* ${record.Servico}${extrasLine}`,
+      `📍 *Local:* ${record.Endereco}`,
+      `💰 *Valor:* ${formatBRL(record.Valor_Total)}`,
+      ``,
+      `🛵 *Lavador designado:* ${washerName} — ${washer.Moto_Modelo} ${washer.Cor} (${washer.Placa})`,
+      ``,
+      paymentNote,
+      ``,
+      `💧 Só lembrando de deixar *1 ponto de água (torneira)* e *1 tomada 110V* acessíveis no horário marcado. Avisaremos aqui assim que ele sair a caminho!`,
+    ].join('\n');
+
+    await this.sendWhatsAppText(record.Cliente_Whats, message);
+  }
+
+  public async sendCustomerBookingPaymentChargeWhatsApp(params: {
+    record: AgendamentoRecord;
+    paymentUrl: string;
+    pixCopiaCola: string;
+    trigger: 'en_route' | 'arrival' | 'post_wash' | 'manual';
+  }): Promise<void> {
+    const { record, paymentUrl, pixCopiaCola, trigger } = params;
+    const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'cliente';
+
+    const titleMap = {
+      en_route: `🛵 *Cobrança Pix Oficial — Nosso lavador saiu a caminho!*`,
+      arrival: `🔔 *Cobrança Pix Oficial — Lavador no local para iniciar!*`,
+      post_wash: `✨ *Lavagem concluída! Segue o Pix oficial da Eco Jato Delivery*`,
+      manual: `💳 *Cobrança Pix Oficial — Eco Jato Delivery*`,
+    };
+    const bodyMap = {
+      en_route: `Nosso lavador já saiu para atender seu *${record.Veiculo}* (OS *${record.ID_OS}*). Para agilizar o início assim que ele chegar, segue o Pix oficial da Eco Jato:`,
+      arrival: `Nossa unidade móvel chegou para lavar seu *${record.Veiculo}* (OS *${record.ID_OS}*). Antes de iniciarmos, finalize pelo Pix oficial da Eco Jato:`,
+      post_wash: `Finalizamos a lavagem do seu *${record.Veiculo}* (OS *${record.ID_OS}*)! Conforme sua condição especial de 1ª lavagem, segue o Pix oficial da Eco Jato para finalizar o pagamento:`,
+      manual: `Segue o link e código Pix oficial da Eco Jato Delivery referente à OS *${record.ID_OS}* (${record.Veiculo}):`,
+    };
+
+    const bubble1 = [
+      titleMap[trigger],
+      ``,
+      `Olá, ${firstName}! ${bodyMap[trigger]}`,
+      ``,
+      `🧼 *Serviço:* ${record.Servico}${record.Extras_Adicionais ? `\n✨ *Extras:* ${record.Extras_Adicionais}` : ''}`,
+      `💰 *Total via Pix:* ${formatBRL(record.Valor_Total)}`,
+      ``,
+      `🔗 *Pague pelo QR Code / Link oficial:*`,
+      paymentUrl,
+      ``,
+      `Ou copie o código *Pix Copia e Cola* na próxima mensagem. Assim que cair, confirmamos automaticamente aqui! 💚`,
+      ``,
+      `🔒 _Para sua segurança e garantia Eco Jato, todos os pagamentos são realizados exclusivamente pelos canais oficiais da Eco Jato Delivery._`,
+    ].join('\n');
+
+    await this.sendWhatsAppBubbles(record.Cliente_Whats, [bubble1, pixCopiaCola]);
+  }
+
+  public async notifyWasherBookingPaidWhatsApp(params: {
+    washer: LavadorRecord;
+    record: AgendamentoRecord;
+  }): Promise<void> {
+    const { washer, record } = params;
+    if (!washer.Telefone) return;
+    const firstName = washer.Nome.trim().split(/\s+/)[0] || washer.ID_Moto;
+    const portalLink = buildWasherPortalMagicLink(washer.ID_Moto, record.ID_OS);
+
+    const message = [
+      `✅ *Pagamento Pix da OS confirmado, ${firstName}!*`,
+      ``,
+      `🧾 *OS:* ${record.ID_OS} — ${record.Cliente_Nome} (${record.Veiculo})`,
+      `💰 *Valor pago:* ${formatBRL(record.Valor_Total)}`,
+      `🟢 Pagamento oficial Eco Jato liberado! Pode seguir com o atendimento tranquilo.`,
+      ``,
+      `📲 *Abrir Painel do Lavador:*`,
+      portalLink,
+    ].join('\n');
+
+    await this.sendWhatsAppText(washer.Telefone, message);
+  }
+
   public async notifyCustomerPaymentConfirmed(params: {
     record: AgendamentoRecord;
     washer: LavadorRecord;
@@ -370,6 +471,14 @@ export class NotificationService {
     const portalLink = buildWasherPortalMagicLink(washer.ID_Moto, record.ID_OS);
     const mapsLink = this.buildGoogleMapsLink(record.Endereco);
 
+    const payLower = (record.Status_Pagamento || '').toLowerCase();
+    const paymentStatusLine =
+      payLower === 'pago' || payLower === 'approved'
+        ? `✅ *Pagamento:* Pago via Pix (${formatBRL(record.Valor_Total)})`
+        : payLower === 'pos_pago_pendente'
+          ? `✨ *Pagamento:* Pós-pago 1ª lavagem (${formatBRL(record.Valor_Total)} — cobrança automática ao concluir)`
+          : `💳 *Pagamento:* Pix oficial antes de iniciar (${formatBRL(record.Valor_Total)} — enviado pela Eco Jato ao sair/chegar)`;
+
     const message = [
       `🛵 *Novo agendamento confirmado, ${firstName}!*`,
       ``,
@@ -380,7 +489,7 @@ export class NotificationService {
       `🧼 *Serviço:* ${record.Servico}${extrasLine}`,
       `📍 *Endereço:* ${record.Endereco}`,
       `🗺️ *Mapa:* ${mapsLink}`,
-      `💰 *Valor Pix:* ${formatBRL(record.Valor_Total)}`,
+      paymentStatusLine,
       `📊 *Meta/Comissão:* ${commission.operationalLabel}`,
       ``,
       `📸 *Obrigatório:* registre *${REQUIRED_PHOTOS_PER_STAGE} fotos ANTES* e *${REQUIRED_PHOTOS_PER_STAGE} fotos DEPOIS* pelo seu painel para concluir o serviço.`,
@@ -425,8 +534,14 @@ export class NotificationService {
             : b.Status_OS === 'aguardando_pagamento'
               ? '⏳ Aguardando Pix'
               : '🟢 Confirmado';
+      const payTag =
+        b.Status_Pagamento === 'pago'
+          ? '✅ Pix pago'
+          : b.Status_Pagamento === 'pos_pago_pendente'
+            ? '✨ Pós-pago ao concluir'
+            : '💳 Pix antes de iniciar';
       return [
-        `*${idx + 1}) ${b.Horario} — ${b.ID_OS}* (${statusBadge})`,
+        `*${idx + 1}) ${b.Horario} — ${b.ID_OS}* (${statusBadge} • ${payTag})`,
         `   👤 ${b.Cliente_Nome}`,
         `   🚗 ${b.Veiculo} (${b.Placa})`,
         `   🧼 ${b.Servico}${extras}`,
@@ -555,6 +670,19 @@ export class NotificationService {
     const { record, washer, commission } = params;
     const links = buildWasherActionLinks(record.ID_OS);
     const washerFullName = `${washer.Nome} ${washer.Sobrenome}`.trim();
+    const payStatus = String(record.Status_Pagamento || '').toLowerCase();
+    const isPaid = payStatus === 'pago' || payStatus === 'approved';
+    const isPostpaid = payStatus === 'pos_pago_pendente';
+    const paymentIntro = isPaid
+      ? `Um novo agendamento foi pago via Pix e confirmado para a unidade ${washer.ID_Moto}:`
+      : isPostpaid
+        ? `Um novo agendamento (1ª lavagem pós-paga — cobrança automática ao concluir) foi confirmado para a unidade ${washer.ID_Moto}:`
+        : `Um novo agendamento (Pix cobrado automaticamente pela Eco Jato antes de iniciar) foi confirmado para a unidade ${washer.ID_Moto}:`;
+    const paymentLineLabel = isPaid
+      ? `Valor Pago: ${formatBRL(record.Valor_Total)} (Pix pago)`
+      : isPostpaid
+        ? `Valor (Pós-pago 1ª lavagem): ${formatBRL(record.Valor_Total)} — cobrança automática após concluir`
+        : `Valor (Pix antes de iniciar): ${formatBRL(record.Valor_Total)} — cobrança automática ao sair/chegar`;
     const subject = `✅ Nova Lavagem Confirmada [${record.ID_OS}] - ${formatISOToBR(
       record.Data_Servico
     )} ${record.Horario}`;
@@ -562,7 +690,7 @@ export class NotificationService {
     const textBody = [
       `Olá, ${washerFullName}!`,
       ``,
-      `Um novo agendamento foi pago via Pix e confirmado para a unidade ${washer.ID_Moto}:`,
+      paymentIntro,
       ``,
       `OS: ${record.ID_OS}`,
       `Data/Hora: ${formatISOToBR(record.Data_Servico)} às ${record.Horario}`,
@@ -571,7 +699,7 @@ export class NotificationService {
       `Veículo: ${record.Veiculo} | Placa: ${record.Placa}`,
       `Serviço: ${record.Servico}`,
       `Extras: ${record.Extras_Adicionais || 'Nenhum'}`,
-      `Valor Pago: ${formatBRL(record.Valor_Total)}`,
+      paymentLineLabel,
       `Comissão / Meta Mensal: ${commission.operationalLabel}`,
       ``,
       `AÇÕES RÁPIDAS:`,
@@ -580,30 +708,31 @@ export class NotificationService {
     ].join('\n');
 
     const htmlBody = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #16302B; border: 1px solid #DCE8E4; border-radius: 12px; overflow: hidden;">
-        <div style="background: #0D5C4A; color: #FFFFFF; padding: 20px 24px;">
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0B251B; border: 1px solid #D4E4DC; border-radius: 12px; overflow: hidden;">
+        <div style="background: #054A26; color: #FFFFFF; padding: 20px 24px;">
           <h2 style="margin: 0; font-size: 20px;">Eco Jato Delivery — Nova OS Confirmada</h2>
           <p style="margin: 6px 0 0; opacity: 0.9;">OS ${record.ID_OS} • ${formatISOToBR(record.Data_Servico)} às ${record.Horario}</p>
         </div>
         <div style="padding: 24px; background: #FFFFFF;">
           <p style="margin-top: 0;">Olá, <strong>${washerFullName}</strong> (${washer.ID_Moto})!</p>
+          <p style="margin-top: 0; color: #3B5B4E; font-size: 13px;">${paymentIntro}</p>
           <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
-            <tr><td style="padding: 6px 0; color: #52736B;">Cliente:</td><td style="padding: 6px 0;"><strong>${record.Cliente_Nome}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #52736B;">Endereço:</td><td style="padding: 6px 0;">${record.Endereco}</td></tr>
-            <tr><td style="padding: 6px 0; color: #52736B;">Veículo:</td><td style="padding: 6px 0;">${record.Veiculo} — Placa <strong>${record.Placa}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #52736B;">Serviço:</td><td style="padding: 6px 0;"><strong>${record.Servico}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #52736B;">Extras:</td><td style="padding: 6px 0;">${record.Extras_Adicionais || 'Nenhum'}</td></tr>
-            <tr><td style="padding: 6px 0; color: #52736B;">Valor Pix:</td><td style="padding: 6px 0;">${formatBRL(record.Valor_Total)}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Cliente:</td><td style="padding: 6px 0;"><strong>${record.Cliente_Nome}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Endereço:</td><td style="padding: 6px 0;">${record.Endereco}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Veículo:</td><td style="padding: 6px 0;">${record.Veiculo} — Placa <strong>${record.Placa}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Serviço:</td><td style="padding: 6px 0;"><strong>${record.Servico}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Extras:</td><td style="padding: 6px 0;">${record.Extras_Adicionais || 'Nenhum'}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Pagamento:</td><td style="padding: 6px 0;">${paymentLineLabel}</td></tr>
           </table>
-          <div style="background: #EDF7F4; border-left: 4px solid #0D5C4A; padding: 12px 16px; border-radius: 6px; margin: 16px 0;">
+          <div style="background: #ECF6F0; border-left: 4px solid #054A26; padding: 12px 16px; border-radius: 6px; margin: 16px 0;">
             <strong>Progresso Mensal / Comissão:</strong><br/>
             ${commission.operationalLabel}
           </div>
           <div style="margin: 24px 0; display: flex; gap: 12px;">
-            <a href="${links.aCaminhoUrl}" style="display: inline-block; background: #0284C7; color: #FFFFFF; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: bold; margin-right: 10px;">🛵 Estou a Caminho</a>
-            <a href="${links.concluirUrl}" style="display: inline-block; background: #0D5C4A; color: #FFFFFF; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: bold;">✅ Concluir Lavagem</a>
+            <a href="${links.aCaminhoUrl}" style="display: inline-block; background: #0891AF; color: #FFFFFF; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: bold; margin-right: 10px;">🛵 Estou a Caminho</a>
+            <a href="${links.concluirUrl}" style="display: inline-block; background: #054A26; color: #FFFFFF; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: bold;">✅ Concluir Lavagem</a>
           </div>
-          <p style="font-size: 12px; color: #52736B;">
+          <p style="font-size: 12px; color: #4A6A5C;">
             Links diretos:<br/>
             A Caminho: ${links.aCaminhoShielded}<br/>
             Concluir: ${links.concluirShielded}

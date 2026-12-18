@@ -27,6 +27,7 @@ import { calendarService } from './services/calendarService.js';
 import { notificationService } from './services/notificationService.js';
 import {
   PhotosRequiredError,
+  buildBookingPaymentUrl,
   confirmExtraPaymentAndDispatch,
   confirmPaymentAndDispatch,
   createBookingWithPix,
@@ -65,6 +66,7 @@ const createBookingSchema = z.object({
   data: z.string().min(4, 'Selecione a data do atendimento.'),
   horario: z.string().min(4, 'Selecione um horário disponível.'),
   cupom: z.string().optional(),
+  paymentMode: z.enum(['antecipado', 'antes_servico', 'apos_lavagem']).optional(),
 });
 
 const validateCouponSchema = z.object({
@@ -216,6 +218,8 @@ function sendFrontendHtml(res: Response, filePath: string, basePath: string): vo
       .replaceAll('src="/admin.js"', `src="${basePath}/admin.js"`)
       .replaceAll('href="/lavador.css"', `href="${basePath}/lavador.css"`)
       .replaceAll('src="/lavador.js"', `src="${basePath}/lavador.js"`)
+      .replaceAll('href="/assets/', `href="${basePath}/assets/`)
+      .replaceAll('src="/assets/', `src="${basePath}/assets/`)
       .replaceAll('href="/lavador"', `href="${basePath}/lavador"`)
       .replaceAll('href="/admin"', `href="${basePath}/admin"`)
       .replaceAll('href="/"', `href="${basePath}/"`);
@@ -255,7 +259,10 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.get('/api/catalog', async (_req: Request, res: Response) => {
     try {
-      const washers = await sheetsService.getActiveLavadores();
+      const [washers, settings] = await Promise.all([
+        sheetsService.getActiveLavadores(),
+        sheetsService.getOperationalSettings(),
+      ]);
       const nowBelem = getBelemNow();
       res.json({
         demoMode: env.demoMode,
@@ -265,10 +272,33 @@ export function createApp(options?: { basePath?: string }): express.Express {
         baseServices: BASE_SERVICES,
         extraServices: EXTRA_SERVICES,
         primaryWasher: washers[0] || null,
+        settings,
       });
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Erro ao carregar catálogo.',
+      });
+    }
+  });
+
+  router.get('/api/customers/eligibility', async (req: Request, res: Response) => {
+    try {
+      const phone = String(req.query.phone || '').trim();
+      const [settings, isNewCustomer] = await Promise.all([
+        sheetsService.getOperationalSettings(),
+        phone.replace(/\D/g, '').length >= 8
+          ? sheetsService.isNewCustomerPhone(phone)
+          : Promise.resolve(true),
+      ]);
+      res.json({
+        ok: true,
+        isNewCustomer,
+        postpaidEnabled: settings.allowPostpaidForNewCustomers,
+        postpaidEligible: settings.allowPostpaidForNewCustomers && isNewCustomer,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao verificar elegibilidade.',
       });
     }
   });
@@ -434,6 +464,8 @@ export function createApp(options?: { basePath?: string }): express.Express {
       res.status(result.reusedExisting ? 200 : 201).json({
         osCode: result.osCode,
         reusedExisting: result.reusedExisting,
+        paymentMode: result.paymentMode,
+        paymentUrl: result.paymentUrl,
         booking: result.record,
         washer: {
           idMoto: result.washer.ID_Moto,
@@ -444,14 +476,16 @@ export function createApp(options?: { basePath?: string }): express.Express {
           fotoUrl: result.washer.Foto_URL,
         },
         commissionProgress: result.commission.operationalLabel,
-        pix: {
-          mpPaymentId: result.pix.mpPaymentId,
-          status: result.pix.status,
-          pixCopiaCola: result.pix.pixCopiaCola,
-          qrCodeBase64: result.pix.qrCodeBase64,
-          expiresAt: result.pix.expiresAt,
-          isDemo: result.pix.isDemo,
-        },
+        pix: result.pix
+          ? {
+              mpPaymentId: result.pix.mpPaymentId,
+              status: result.pix.status,
+              pixCopiaCola: result.pix.pixCopiaCola,
+              qrCodeBase64: result.pix.qrCodeBase64,
+              expiresAt: result.pix.expiresAt,
+              isDemo: result.pix.isDemo,
+            }
+          : null,
       });
     } catch (error) {
       res.status(400).json({
@@ -508,6 +542,98 @@ export function createApp(options?: { basePath?: string }): express.Express {
     }
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.sendFile(filePath);
+  });
+
+  router.get('/api/public/bookings/:osCode/payment', async (req: Request, res: Response) => {
+    try {
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      let record = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      if (!record) {
+        res.status(404).json({ error: `Ordem de Serviço ${osCode} não encontrada.` });
+        return;
+      }
+
+      const meta = await sheetsService.getOsPaymentMeta(record.ID_OS);
+      const paymentMode = sheetsService.inferPaymentMode(record, meta);
+      let payLower = record.Status_Pagamento.toLowerCase();
+
+      // Verifica status ao vivo no Mercado Pago caso webhook tenha atrasado
+      if (
+        payLower !== 'pago' &&
+        payLower !== 'approved' &&
+        record.MP_Payment_ID &&
+        !mercadoPagoService.isDemo()
+      ) {
+        try {
+          const mp = await mercadoPagoService.getPaymentById(record.MP_Payment_ID);
+          if (mp && mp.status === 'approved') {
+            const confirmed = await confirmPaymentAndDispatch({
+              idOs: record.ID_OS,
+              mpPaymentId: mp.id,
+            });
+            record = confirmed.record;
+            payLower = record.Status_Pagamento.toLowerCase();
+          }
+        } catch {
+          // ignore transient poll error
+        }
+      }
+
+      let pixCopiaCola = meta?.pixCopiaCola || mercadoPagoService.getCachedPix(record.ID_OS)?.pixCopiaCola || '';
+      let qrCodeBase64 = meta?.qrCodeBase64 || mercadoPagoService.getCachedPix(record.ID_OS)?.qrCodeBase64 || '';
+
+      // Se a OS ainda está em aberto e sem QR Code gerado, cria Pix oficial na hora
+      if (
+        payLower !== 'pago' &&
+        payLower !== 'approved' &&
+        record.Status_OS.toLowerCase() !== 'cancelado' &&
+        !pixCopiaCola
+      ) {
+        const freshPix = await mercadoPagoService.createPixPayment({
+          osCode: record.ID_OS,
+          amount: record.Valor_Total,
+          description: `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`,
+          payerName: record.Cliente_Nome,
+        });
+        record = await sheetsService.updateAgendamento(record.ID_OS, {
+          MP_Payment_ID: freshPix.mpPaymentId,
+        });
+        pixCopiaCola = freshPix.pixCopiaCola;
+        qrCodeBase64 = freshPix.qrCodeBase64;
+        await sheetsService.setOsPaymentMeta(record.ID_OS, {
+          paymentMode,
+          paymentUrl: buildBookingPaymentUrl(record.ID_OS),
+          pixCopiaCola,
+          qrCodeBase64,
+        });
+      }
+
+      const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'Cliente';
+      res.json({
+        ok: true,
+        demoMode: env.demoMode,
+        booking: {
+          osCode: record.ID_OS,
+          clientePrimeiroNome: firstName,
+          veiculo: record.Veiculo,
+          placa: record.Placa,
+          servico: record.Servico,
+          extras: record.Extras_Adicionais || '',
+          dataServico: record.Data_Servico,
+          horario: record.Horario,
+          valorTotal: record.Valor_Total,
+          statusPagamento: record.Status_Pagamento,
+          statusOs: record.Status_OS,
+          paymentMode,
+          pixCopiaCola,
+          qrCodeBase64,
+        },
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar pagamento da OS.',
+      });
+    }
   });
 
   router.get('/api/public/extras/:extraId', async (req: Request, res: Response) => {
@@ -960,6 +1086,10 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.get(['/lavador', '/lavador/*'], (req: Request, res: Response) => {
     sendFrontendHtml(res, path.join(frontendDir, 'lavador.html'), resolveRequestBasePath(req));
+  });
+
+  router.get('/pagar/:osCode', (req: Request, res: Response) => {
+    sendFrontendHtml(res, path.join(frontendDir, 'pagar-os.html'), resolveRequestBasePath(req));
   });
 
   router.get('/pagar-extra/:extraId', (req: Request, res: Response) => {

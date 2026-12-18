@@ -1,24 +1,25 @@
 :root {
-  --em-950: #062b22;
-  --em-900: #0a4336;
-  --em-800: #0d5c4a;
-  --em-700: #0f765f;
-  --em-600: #109474;
-  --em-100: #e5f6f0;
-  --em-50: #f3faf7;
-  --bg: #eef4f2;
+  --em-950: #032b16;
+  --em-900: #054a26;
+  --em-800: #054a26;
+  --em-700: #0891af;
+  --em-600: #0891af;
+  --em-100: #dff4fa;
+  --em-50: #effafc;
+  --leaf: #65a834;
+  --bg: #f1f8fa;
   --card: #ffffff;
-  --ink: #0f2520;
-  --muted: #546e68;
-  --border: #d7e5e0;
+  --ink: #0b291c;
+  --muted: #4b6862;
+  --border: #d5e6ea;
   --danger: #dc2626;
   --danger-bg: #fef2f2;
   --amber: #b45309;
   --amber-bg: #fffbeb;
-  --sky: #0369a1;
-  --sky-bg: #f0f9ff;
+  --sky: #0891af;
+  --sky-bg: #effafc;
   --radius: 16px;
-  --shadow: 0 4px 18px rgba(6, 43, 34, 0.07);
+  --shadow: 0 6px 20px rgba(5, 74, 38, 0.07);
 }
 
 * {
@@ -52,7 +53,7 @@ h1, h2, h3, strong {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: linear-gradient(155deg, var(--em-950) 0%, var(--em-800) 100%);
+  background: linear-gradient(145deg, #054a26 0%, #0891af 100%);
 }
 
 .login-card {
@@ -73,8 +74,12 @@ h1, h2, h3, strong {
 
 .login-brand h1 {
   margin: 0;
-  font-size: 20px;
-  color: var(--em-950);
+  font-size: 19px;
+  color: var(--em-900);
+}
+
+.aqua-word {
+  color: #0891af;
 }
 
 .login-brand p {
@@ -91,22 +96,32 @@ h1, h2, h3, strong {
 }
 
 .brand-mark {
-  width: 46px;
-  height: 46px;
+  width: 50px;
+  height: 50px;
   border-radius: 14px;
-  background: var(--em-100);
+  background: #ffffff;
+  border: 1px solid var(--border);
+  padding: 4px;
   display: grid;
   place-items: center;
-  font-size: 24px;
   flex-shrink: 0;
+  box-shadow: 0 4px 12px rgba(8, 145, 175, 0.12);
 }
 
 .brand-mark.sm {
-  width: 38px;
-  height: 38px;
+  width: 40px;
+  height: 40px;
   border-radius: 11px;
-  font-size: 20px;
-  background: rgba(255, 255, 255, 0.16);
+  padding: 3px;
+  background: #ffffff;
+  border: none;
+}
+
+.brand-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 
 .stacked-form {
@@ -237,12 +252,12 @@ h1, h2, h3, strong {
 }
 
 .btn-primary {
-  background: var(--em-800);
+  background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
   color: #fff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--em-700);
+  filter: brightness(1.06);
 }
 
 .btn-success {
@@ -306,14 +321,14 @@ h1, h2, h3, strong {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: linear-gradient(135deg, var(--em-950), var(--em-800));
+  background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
   color: #fff;
   padding: 12px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  box-shadow: 0 4px 16px rgba(6, 43, 34, 0.18);
+  box-shadow: 0 6px 18px rgba(5, 74, 38, 0.2);
 }
 
 .topbar-brand {
@@ -749,12 +764,12 @@ h1, h2, h3, strong {
 }
 
 .commission-hero {
-  background: linear-gradient(145deg, var(--em-950) 0%, var(--em-800) 100%);
+  background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
   color: #fff;
   border-radius: 20px;
   padding: 20px;
   margin-bottom: 14px;
-  box-shadow: 0 12px 26px rgba(6, 43, 34, 0.22);
+  box-shadow: 0 12px 26px rgba(5, 74, 38, 0.24);
 }
 
 .commission-hero-label {

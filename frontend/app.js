@@ -15,6 +15,13 @@
     selectedSlot: '',
     availability: null,
     appliedCoupon: null,
+    settings: {
+      allowBookingWithoutPrepayment: true,
+      allowPostpaidForNewCustomers: true,
+      autoChargeOnEnRoute: true,
+    },
+    selectedPaymentMode: 'antes_servico',
+    postpaidEligible: true,
     activeOsCode: '',
     pollTimer: null,
     savedProfile: null,
@@ -65,6 +72,8 @@
     applyCouponBtn: document.getElementById('apply-coupon-btn'),
     couponFeedback: document.getElementById('coupon-feedback'),
     couponHint: document.getElementById('coupon-hint'),
+    paymentModesList: document.getElementById('payment-modes-list'),
+    postpaidEligibilityNote: document.getElementById('postpaid-eligibility-note'),
     formErrorBox: document.getElementById('form-error-box'),
     submitMobileBtn: document.getElementById('submit-booking-btn-mobile'),
     submitDesktopBtn: document.getElementById('submit-booking-btn-desktop'),
@@ -95,6 +104,8 @@
     simulatePixPaidBtn: document.getElementById('simulate-pix-paid-btn'),
     newBookingFromPix: document.getElementById('new-booking-from-pix'),
     // Confirmed view
+    confirmedTitle: document.getElementById('confirmed-title'),
+    confirmedSubtitle: document.getElementById('confirmed-subtitle'),
     confirmedOsCode: document.getElementById('confirmed-os-code'),
     confirmedDetails: document.getElementById('confirmed-details'),
     startAnotherBookingBtn: document.getElementById('start-another-booking-btn'),
@@ -448,16 +459,142 @@
   }
 
   // =========================================================================
+  // Payment Modes (Agendar sem pagar / Pós-pago novos clientes / Pix agora)
+  // =========================================================================
+
+  function getSubmitButtonLabel(loading = false) {
+    if (loading) {
+      return state.selectedPaymentMode === 'antecipado'
+        ? 'Gerando Pix...'
+        : 'Confirmando Agendamento...';
+    }
+    if (state.selectedPaymentMode === 'apos_lavagem') {
+      return '✨ Confirmar 1ª Lavagem (Pagar Após Concluir)';
+    }
+    if (state.selectedPaymentMode === 'antes_servico') {
+      return '✅ Confirmar Agendamento (Sem Pagar Agora)';
+    }
+    return '⚡ Gerar Pix e Reservar Horário';
+  }
+
+  function updateSubmitButtonLabels(loading = false) {
+    const label = getSubmitButtonLabel(loading);
+    els.submitMobileBtn.textContent = label;
+    els.submitDesktopBtn.textContent = label;
+    els.mobileBarCta.textContent =
+      state.selectedPaymentMode === 'antecipado' ? 'Gerar Pix →' : 'Confirmar →';
+  }
+
+  function renderPaymentModes() {
+    if (!els.paymentModesList) return;
+    const options = [];
+    if (state.settings.allowBookingWithoutPrepayment) {
+      options.push({
+        id: 'antes_servico',
+        title: '💳 Agendar agora e pagar antes de iniciar',
+        badge: 'Padrão • Sem Pagar Agora',
+        desc: 'Reserve seu horário gratuitamente agora. Enviaremos o link e código Pix oficial da Eco Jato no seu WhatsApp quando o lavador sair a caminho ou chegar no local.',
+        disabled: false,
+      });
+    }
+    if (state.settings.allowPostpaidForNewCustomers) {
+      options.push({
+        id: 'apos_lavagem',
+        title: '✨ Pagar somente após a lavagem concluída',
+        badge: state.postpaidEligible ? 'Exclusivo 1ª Lavagem' : 'Somente Novos Clientes',
+        desc: state.postpaidEligible
+          ? 'Sua primeira lavagem com a Eco Jato? Confira o carro pronto e brilhando antes de pagar! O Pix oficial chega no seu WhatsApp após a conclusão.'
+          : 'Este benefício é exclusivo para a primeira lavagem de novos clientes. Use "Pagar antes de iniciar" ou "Pagar agora via Pix".',
+        disabled: !state.postpaidEligible,
+      });
+    }
+    options.push({
+      id: 'antecipado',
+      title: '⚡ Pagar agora via Pix',
+      badge: '',
+      desc: 'Prefere já deixar pago agora? Geramos o QR Code e código Pix Copia e Cola imediatamente.',
+      disabled: false,
+    });
+
+    // Ensure selectedPaymentMode is valid and enabled
+    const currentOpt = options.find((o) => o.id === state.selectedPaymentMode && !o.disabled);
+    if (!currentOpt) {
+      const firstValid = options.find((o) => !o.disabled) || options[0];
+      state.selectedPaymentMode = firstValid ? firstValid.id : 'antecipado';
+    }
+
+    els.paymentModesList.innerHTML = options
+      .map(
+        (opt) => `
+        <button type="button"
+          class="pay-mode-card ${state.selectedPaymentMode === opt.id ? 'selected' : ''} ${opt.disabled ? 'disabled' : ''}"
+          data-payment-mode="${opt.id}"
+          ${opt.disabled ? 'disabled' : ''}>
+          <div class="pay-mode-top">
+            <span class="pay-mode-title">${opt.title}</span>
+            ${
+              opt.badge
+                ? `<span class="pay-mode-badge ${opt.disabled ? 'muted' : ''}">${opt.badge}</span>`
+                : ''
+            }
+          </div>
+          <p class="pay-mode-desc">${opt.desc}</p>
+        </button>
+      `
+      )
+      .join('');
+
+    els.paymentModesList.querySelectorAll('[data-payment-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        state.selectedPaymentMode = btn.dataset.paymentMode;
+        renderPaymentModes();
+      });
+    });
+
+    updateSubmitButtonLabels(false);
+  }
+
+  let eligibilityTimer = null;
+  async function checkCustomerPostpaidEligibility(phoneRaw) {
+    if (!state.settings.allowPostpaidForNewCustomers) return;
+    const digits = String(phoneRaw || '').replace(/\D/g, '');
+    if (digits.length < 10) {
+      state.postpaidEligible = true;
+      els.postpaidEligibilityNote?.classList.add('hidden');
+      renderPaymentModes();
+      return;
+    }
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/customers/eligibility?phone=${encodeURIComponent(phoneRaw)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      state.postpaidEligible = Boolean(data.postpaidEligible);
+      if (!state.postpaidEligible && els.postpaidEligibilityNote) {
+        els.postpaidEligibilityNote.textContent =
+          '👋 Identificamos que você já é cliente da casa! O pós-pago é exclusivo da 1ª lavagem — você pode agendar sem pagar agora e quitar antes de iniciar.';
+        els.postpaidEligibilityNote.className = 'feedback-msg success';
+        els.postpaidEligibilityNote.classList.remove('hidden');
+      } else {
+        els.postpaidEligibilityNote?.classList.add('hidden');
+      }
+      renderPaymentModes();
+    } catch {
+      // ignore transient network error
+    }
+  }
+
+  // =========================================================================
   // Booking Submission & Pix Polling
   // =========================================================================
 
   function setSubmitting(loading) {
-    const label = loading ? 'Gerando Pix...' : 'Gerar Pix e Reservar Horário';
     els.submitMobileBtn.disabled = loading;
     els.submitDesktopBtn.disabled = loading;
     els.mobileBarCta.disabled = loading;
-    els.submitMobileBtn.textContent = label;
-    els.submitDesktopBtn.textContent = label;
+    updateSubmitButtonLabels(loading);
   }
 
   async function handleSubmitBooking(e) {
@@ -481,6 +618,7 @@
       data: state.selectedDate,
       horario: state.selectedSlot,
       cupom: state.appliedCoupon?.valid ? state.appliedCoupon.codigo : undefined,
+      paymentMode: state.selectedPaymentMode,
     };
 
     if (payload.clienteNome.length < 2) return showFormError('Informe seu nome completo.');
@@ -520,7 +658,11 @@
         placa: payload.placa,
       });
 
-      openPixScreen(data);
+      if (data.pix && data.paymentMode === 'antecipado') {
+        openPixScreen(data);
+      } else {
+        openConfirmedScreen(data);
+      }
     } catch (err) {
       showFormError(err.message);
     } finally {
@@ -597,16 +739,42 @@
     els.confirmedView.classList.remove('hidden');
 
     const b = data.booking || data.record;
-    els.confirmedOsCode.textContent = b.ID_OS;
+    const isPaid = b.Status_Pagamento === 'pago' || b.Status_Pagamento === 'approved';
+    const isPostpaid =
+      data.paymentMode === 'apos_lavagem' || b.Status_Pagamento === 'pos_pago_pendente';
+
+    if (els.confirmedTitle) {
+      els.confirmedTitle.textContent = isPaid
+        ? 'Pagamento confirmado e lavagem agendada!'
+        : isPostpaid
+          ? '1ª Lavagem agendada! Você paga só ao concluir.'
+          : 'Horário reservado! Sem pagamento antecipado.';
+    }
+    if (els.confirmedSubtitle) {
+      els.confirmedSubtitle.innerHTML = isPaid
+        ? `Tudo certo com a OS <strong id="confirmed-os-code">${escapeHtml(b.ID_OS)}</strong>. Enviamos o comprovante no seu WhatsApp e avisaremos quando o lavador sair a caminho!`
+        : isPostpaid
+          ? `Sua OS <strong id="confirmed-os-code">${escapeHtml(b.ID_OS)}</strong> está garantida! Enviaremos o Pix oficial da Eco Jato no seu WhatsApp <strong>somente após a lavagem concluída</strong>.`
+          : `Sua OS <strong id="confirmed-os-code">${escapeHtml(b.ID_OS)}</strong> está garantida! Enviaremos o link e Pix oficial da Eco Jato no seu WhatsApp <strong>pouco antes de iniciarmos o serviço</strong>.`;
+    } else {
+      els.confirmedOsCode.textContent = b.ID_OS;
+    }
+
+    const payLabel = isPaid
+      ? `✅ Pago via Pix (${formatBRL(b.Valor_Total)})`
+      : isPostpaid
+        ? `✨ Pós-pago 1ª lavagem (${formatBRL(b.Valor_Total)} via Pix ao concluir)`
+        : `💳 Pix oficial enviado antes de iniciar (${formatBRL(b.Valor_Total)})`;
+
     els.confirmedDetails.innerHTML = `
-      <div><strong>📅 Data e Horário:</strong> ${formatIsoToBr(b.Data_Servico)} às ${b.Horario}</div>
-      <div><strong>👤 Cliente:</strong> ${b.Cliente_Nome}</div>
-      <div><strong>🚗 Veículo:</strong> ${b.Veiculo} (${b.Placa})</div>
-      <div><strong>🧼 Serviço:</strong> ${b.Servico}</div>
-      ${b.Extras_Adicionais ? `<div><strong>✨ Extras:</strong> ${b.Extras_Adicionais}</div>` : ''}
-      <div><strong>📍 Local:</strong> ${b.Endereco}</div>
-      <div><strong>💰 Total Pago:</strong> ${formatBRL(b.Valor_Total)}</div>
-      ${data.washer ? `<div><strong>🛵 Lavador:</strong> ${data.washer.nome} (${data.washer.motoModelo} ${data.washer.cor})</div>` : ''}
+      <div><strong>📅 Data e Horário:</strong> ${formatIsoToBr(b.Data_Servico)} às ${escapeHtml(b.Horario)}</div>
+      <div><strong>👤 Cliente:</strong> ${escapeHtml(b.Cliente_Nome)}</div>
+      <div><strong>🚗 Veículo:</strong> ${escapeHtml(b.Veiculo)} (${escapeHtml(b.Placa)})</div>
+      <div><strong>🧼 Serviço:</strong> ${escapeHtml(b.Servico)}</div>
+      ${b.Extras_Adicionais ? `<div><strong>✨ Extras:</strong> ${escapeHtml(b.Extras_Adicionais)}</div>` : ''}
+      <div><strong>📍 Local:</strong> ${escapeHtml(b.Endereco)}</div>
+      <div><strong>💰 Pagamento:</strong> ${payLabel}</div>
+      ${data.washer ? `<div><strong>🛵 Lavador:</strong> ${escapeHtml(data.washer.nome)} (${escapeHtml(data.washer.motoModelo)} ${escapeHtml(data.washer.cor)})</div>` : ''}
     `;
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1047,6 +1215,13 @@
     }
   });
 
+  els.clienteWhats.addEventListener('input', () => {
+    clearTimeout(eligibilityTimer);
+    eligibilityTimer = setTimeout(() => {
+      checkCustomerPostpaidEligibility(els.clienteWhats.value.trim());
+    }, 450);
+  });
+
   // =========================================================================
   // Bootstrap
   // =========================================================================
@@ -1061,6 +1236,15 @@
       state.baseServices = catalog.baseServices || [];
       state.extraServices = catalog.extraServices || [];
       state.primaryWasher = catalog.primaryWasher || null;
+      if (catalog.settings) {
+        state.settings = {
+          ...state.settings,
+          ...catalog.settings,
+        };
+      }
+      state.selectedPaymentMode = state.settings.allowBookingWithoutPrepayment
+        ? 'antes_servico'
+        : 'antecipado';
 
       if (state.demoMode) {
         els.demoBadge.classList.remove('hidden');
@@ -1089,6 +1273,10 @@
       }
 
       await tryRestoreCustomerProfile();
+      renderPaymentModes();
+      if (els.clienteWhats.value.trim().replace(/\D/g, '').length >= 10) {
+        await checkCustomerPostpaidEligibility(els.clienteWhats.value.trim());
+      }
       renderSummary();
     } catch (err) {
       els.baseServicesList.innerHTML =

@@ -25,6 +25,7 @@ import { sendDailyWasherBriefings } from '../services/schedulerService.js';
 import {
   confirmPaymentAndDispatch,
   createBookingWithPix,
+  generateOrSendBookingCharge,
   handleWasherOperationalAction,
 } from '../services/bookingOrchestrator.js';
 
@@ -76,6 +77,7 @@ const manualBookingSchema = z.object({
   cupom: z.string().optional(),
   unidadeMoto: z.string().optional(),
   markAsPaid: z.boolean().optional().default(false),
+  paymentMode: z.enum(['antecipado', 'antes_servico', 'apos_lavagem']).optional(),
 });
 
 const updateBookingSchema = z.object({
@@ -218,9 +220,13 @@ export function createAdminRouter(): Router {
   router.get('/dashboard', async (req: Request, res: Response) => {
     try {
       const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
-      const analytics = await sheetsService.getDashboardAnalytics(monthParam);
+      const [analytics, settings] = await Promise.all([
+        sheetsService.getDashboardAnalytics(monthParam),
+        sheetsService.getOperationalSettings(),
+      ]);
       res.json({
         analytics,
+        settings,
         integrations: getIntegrationsSnapshot(),
         catalog: {
           baseServices: BASE_SERVICES,
@@ -232,6 +238,38 @@ export function createAdminRouter(): Router {
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Erro ao carregar dashboard.',
+      });
+    }
+  });
+
+  router.get('/settings', async (_req: Request, res: Response) => {
+    try {
+      const settings = await sheetsService.getOperationalSettings();
+      res.json({ ok: true, settings });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao carregar configurações.',
+      });
+    }
+  });
+
+  router.patch('/settings', async (req: Request, res: Response) => {
+    try {
+      const patch: Record<string, boolean> = {};
+      if (typeof req.body?.allowBookingWithoutPrepayment === 'boolean') {
+        patch.allowBookingWithoutPrepayment = req.body.allowBookingWithoutPrepayment;
+      }
+      if (typeof req.body?.allowPostpaidForNewCustomers === 'boolean') {
+        patch.allowPostpaidForNewCustomers = req.body.allowPostpaidForNewCustomers;
+      }
+      if (typeof req.body?.autoChargeOnEnRoute === 'boolean') {
+        patch.autoChargeOnEnRoute = req.body.autoChargeOnEnRoute;
+      }
+      const settings = await sheetsService.updateOperationalSettings(patch);
+      res.json({ ok: true, settings });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao atualizar configurações.',
       });
     }
   });
@@ -361,12 +399,12 @@ export function createAdminRouter(): Router {
 
       let confirmedDispatch = null;
       if (markAsPaid) {
-        if (created.pix.mpPaymentId && created.pix.isDemo) {
+        if (created.pix?.mpPaymentId && created.pix.isDemo) {
           mercadoPagoService.markDemoPaymentApproved(created.pix.mpPaymentId);
         }
         confirmedDispatch = await confirmPaymentAndDispatch({
           idOs: created.osCode,
-          mpPaymentId: created.pix.mpPaymentId || `MANUAL-ADMIN-${Date.now()}`,
+          mpPaymentId: created.pix?.mpPaymentId || `MANUAL-ADMIN-${Date.now()}`,
         });
       }
 
@@ -431,6 +469,27 @@ export function createAdminRouter(): Router {
     } catch (error) {
       res.status(400).json({
         error: error instanceof Error ? error.message : 'Erro ao confirmar pagamento.',
+      });
+    }
+  });
+
+  router.post('/bookings/:osCode/send-charge', async (req: Request, res: Response) => {
+    try {
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      const result = await generateOrSendBookingCharge({
+        osCode,
+        trigger: 'manual',
+      });
+      res.json({
+        ok: true,
+        alreadyPaid: result.alreadyPaid,
+        sentWhatsApp: result.sentWhatsApp,
+        paymentUrl: result.paymentUrl,
+        booking: result.record,
+      });
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : 'Erro ao enviar cobrança Pix.',
       });
     }
   });

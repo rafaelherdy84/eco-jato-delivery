@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0A4D3C" />
+  <meta name="theme-color" content="#054A26" />
   <title>Eco Jato Delivery — Lavagem Ecológica a Domicílio em Belém e Ananindeua</title>
   <meta name="description" content="Agende sua lavagem automotiva ecológica a domicílio em Belém e Ananindeua. Produtos Vonixx e Cadillac, zero fila e pagamento rápido via Pix." />
+  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+  <link rel="apple-touch-icon" href="/assets/logo-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
@@ -15,46 +17,137 @@
   <!-- Header -->
   <header class="site-header">
     <div class="container header-inner">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">💧</div>
-        <div>
-          <span class="brand-name">Eco Jato Delivery</span>
+      <a href="/" class="brand" aria-label="Eco Jato Delivery — Início">
+        <div class="brand-logo-wrap">
+          <img src="/assets/logo-icon.png" alt="Logo Eco Jato Delivery" class="brand-logo-img" />
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">ECO JATO <span class="brand-name-aqua">DELIVERY</span></span>
           <span class="brand-sub">Belém &amp; Ananindeua • PA</span>
         </div>
-      </div>
+      </a>
+
+      <nav class="header-nav" aria-label="Navegação rápida">
+        <a href="#como-funciona">Como funciona</a>
+        <a href="#agendar">Serviços &amp; Preços</a>
+      </nav>
+
       <div class="header-actions">
         <span id="demo-badge" class="badge badge-demo hidden">Modo Demo</span>
         <button id="open-chat-btn" type="button" class="btn btn-outline btn-sm hidden">
-          💬 Simular Agente WhatsApp
+          💬 Simular WhatsApp
         </button>
-        <a href="/admin" class="btn btn-outline btn-sm" title="Abrir Painel de Gestão">
+        <a href="#agendar" class="btn btn-primary btn-sm header-cta">
+          Agendar Agora
+        </a>
+        <a href="/admin" class="btn btn-ghost btn-sm" title="Abrir Painel de Gestão">
           ⚙️ Gestão
         </a>
       </div>
     </div>
   </header>
 
-  <!-- Hero -->
+  <!-- Luminous Split Hero -->
   <section class="hero">
-    <div class="container hero-inner">
+    <div class="hero-glow hero-glow-aqua" aria-hidden="true"></div>
+    <div class="hero-glow hero-glow-leaf" aria-hidden="true"></div>
+
+    <div class="container hero-grid">
       <div class="hero-copy">
-        <span class="pill">🌿 Lavagem Automotiva Ecológica no Conforto de Casa</span>
-        <h1>Seu carro impecável na porta de casa ou do trabalho, sem fila.</h1>
-        <p>
-          Nossa unidade móvel vai até você em <strong>Belém e Ananindeua</strong> com produtos profissionais
-          <strong>Vonixx &amp; Cadillac</strong> e lavagem técnica que protege a pintura contra o sol e a chuva amazônica.
+        <span class="pill">
+          <span class="pill-dot" aria-hidden="true"></span>
+          Lavagem Automotiva Ecológica a Domicílio
+        </span>
+        <h1>
+          Seu carro impecável na porta de casa,
+          <span class="hero-accent">sem perder tempo em fila.</span>
+        </h1>
+        <p class="hero-lead">
+          Nossa unidade móvel vai até sua casa, condomínio ou trabalho em
+          <strong>Belém e Ananindeua</strong> com produtos profissionais
+          <strong>Vonixx &amp; Cadillac</strong> — proteção real contra o sol forte e a chuva amazônica.
         </p>
+
+        <div class="hero-cta-row">
+          <a href="#agendar" class="btn btn-primary btn-lg">
+            💧 Agendar Lavagem Agora
+          </a>
+          <a href="#como-funciona" class="btn btn-outline btn-lg">
+            Como funciona ↓
+          </a>
+        </div>
+
         <div class="hero-highlights">
-          <div class="highlight-chip">⚡ Confirmação imediata via Pix</div>
-          <div class="highlight-chip">🏢 Atendemos casas, prédios e empresas</div>
-          <div class="highlight-chip">💧 Requer 1 torneira + 1 tomada 110V</div>
+          <div class="highlight-chip">
+            <span class="chip-icon">⚡</span>
+            <span>Agende sem pagar agora (Pix oficial no atendimento)</span>
+          </div>
+          <div class="highlight-chip">
+            <span class="chip-icon">📸</span>
+            <span>Checklist com fotos antes e depois</span>
+          </div>
+          <div class="highlight-chip">
+            <span class="chip-icon">💧</span>
+            <span>Requer 1 torneira + 1 tomada 110V</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-visual">
+        <div class="hero-brand-card">
+          <div class="hero-brand-badge">Atendimento Delivery • PA</div>
+          <img
+            src="/assets/logo-ecojato.png"
+            alt="Eco Jato Delivery — Lavagem Ecológica a Domicílio"
+            class="hero-logo-full"
+          />
+          <div class="hero-card-features">
+            <div class="hcf-item">
+              <strong>Vonixx &amp; Cadillac</strong>
+              <span>Produtos automotivos premium</span>
+            </div>
+            <div class="hcf-divider" aria-hidden="true"></div>
+            <div class="hcf-item">
+              <strong>Moto-Unidade</strong>
+              <span>Pontual no local combinado</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- How It Works Strip -->
+  <section id="como-funciona" class="how-section">
+    <div class="container">
+      <div class="how-grid">
+        <div class="how-card">
+          <span class="how-num">01</span>
+          <div>
+            <h3>Escolha serviço e horário</h3>
+            <p>Veja os horários livres em tempo real para hoje ou próximos dias em Belém e Ananindeua.</p>
+          </div>
+        </div>
+        <div class="how-card">
+          <span class="how-num">02</span>
+          <div>
+            <h3>Confirme no Pix oficial</h3>
+            <p>Pagamento rápido via Mercado Pago oficial Eco Jato com comprovante e avisos no WhatsApp.</p>
+          </div>
+        </div>
+        <div class="how-card">
+          <span class="how-num">03</span>
+          <div>
+            <h3>Brilho entregue na sua porta</h3>
+            <p>Nosso lavador avisa quando sai a caminho, registra fotos antes/depois e deixa seu carro novo.</p>
+          </div>
         </div>
       </div>
     </div>
   </section>
 
   <!-- Main Content -->
-  <main class="container main-layout">
+  <main id="agendar" class="container main-layout">
     <!-- BOOKING FORM VIEW -->
     <div id="booking-view" class="booking-grid">
       <form id="booking-form" class="form-column" novalidate>
@@ -253,6 +346,20 @@
           <p id="coupon-feedback" class="feedback-msg hidden" aria-live="polite"></p>
         </section>
 
+        <!-- Step 6: Forma de Pagamento -->
+        <section class="card">
+          <div class="step-header">
+            <span class="step-number">6</span>
+            <div>
+              <h2>Quando você prefere pagar via Pix?</h2>
+              <p>Todos os pagamentos são feitos exclusivamente pelo link/Pix oficial da Eco Jato Delivery no seu WhatsApp.</p>
+            </div>
+          </div>
+
+          <div id="payment-modes-list" class="payment-modes-grid" role="radiogroup" aria-label="Forma de pagamento"></div>
+          <p id="postpaid-eligibility-note" class="feedback-msg hidden" aria-live="polite"></p>
+        </section>
+
         <div id="form-error-box" class="error-banner hidden" role="alert"></div>
 
         <!-- Mobile Submit Button (inside flow) -->
@@ -266,6 +373,7 @@
       <!-- Desktop Sticky Summary Sidebar -->
       <aside class="summary-column">
         <div class="card summary-card">
+          <div class="summary-top-accent" aria-hidden="true"></div>
           <h3>Resumo do Pedido</h3>
           <div id="summary-content" class="summary-details">
             <p class="muted">Selecione o serviço para ver o resumo.</p>
@@ -289,6 +397,10 @@
           <button type="button" id="submit-booking-btn-desktop" class="btn btn-primary btn-lg btn-block">
             Gerar Pix e Reservar Horário
           </button>
+
+          <div class="summary-trust-note">
+            🔒 Pagamento 100% oficial via Mercado Pago Pix
+          </div>
 
           <div id="washer-preview-box" class="washer-mini hidden">
             <div class="washer-avatar" id="preview-washer-avatar">CE</div>
@@ -362,9 +474,9 @@
     <section id="confirmed-view" class="pix-wrapper hidden" aria-live="polite">
       <div class="card confirmed-card">
         <div class="confirmed-icon">✅</div>
-        <h2>Pagamento confirmado e lavagem agendada!</h2>
-        <p class="confirmed-subtitle">
-          Tudo certo com a OS <strong id="confirmed-os-code"></strong>. Enviamos o comprovante no seu WhatsApp e avisaremos quando o lavador sair a caminho!
+        <h2 id="confirmed-title">Agendamento confirmado!</h2>
+        <p id="confirmed-subtitle" class="confirmed-subtitle">
+          Tudo certo com a OS <strong id="confirmed-os-code"></strong>. Enviamos a confirmação no seu WhatsApp e avisaremos quando o lavador sair a caminho!
         </p>
 
         <div id="confirmed-details" class="confirmed-details"></div>
@@ -394,9 +506,12 @@
   <!-- WhatsApp Consultative AI Agent Simulator Drawer (Demo Mode) -->
   <div id="chat-drawer" class="chat-drawer hidden" role="dialog" aria-label="Simulador Agente WhatsApp IA">
     <div class="chat-header">
-      <div>
-        <strong>🤖 Agente WhatsApp — Eco Jato</strong>
-        <small>Teste o funil consultivo, objeções e geração de Pix</small>
+      <div class="chat-header-brand">
+        <img src="/assets/logo-icon.png" alt="Eco Jato" class="chat-header-logo" />
+        <div>
+          <strong>Agente WhatsApp — Eco Jato</strong>
+          <small>Teste o funil consultivo, objeções e geração de Pix</small>
+        </div>
       </div>
       <button type="button" id="close-chat-btn" class="icon-close" aria-label="Fechar">✕</button>
     </div>
@@ -412,12 +527,22 @@
   </div>
 
   <footer class="site-footer">
-    <div class="container">
-      <p><strong>Eco Jato Delivery</strong> • Lavagem Automotiva Ecológica em Belém e Ananindeua, PA</p>
-      <p class="muted">
-        Produtos automotivos profissionais Vonixx &amp; Cadillac • Pagamento seguro via Mercado Pago Pix •
-        <a href="/admin" style="color: inherit; text-decoration: underline;">Painel do Gestor</a>
-      </p>
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="/assets/logo-icon.png" alt="Eco Jato Delivery" class="footer-logo" />
+        <div>
+          <strong>ECO JATO <span class="brand-name-aqua">DELIVERY</span></strong>
+          <span>Lavagem Automotiva Ecológica em Belém e Ananindeua, PA</span>
+        </div>
+      </div>
+      <div class="footer-meta">
+        <span>Produtos Vonixx &amp; Cadillac • Pagamento seguro Mercado Pago Pix</span>
+        <div class="footer-links">
+          <a href="/admin">Painel do Gestor</a>
+          <span>•</span>
+          <a href="/lavador">Área do Lavador</a>
+        </div>
+      </div>
     </div>
   </footer>
 

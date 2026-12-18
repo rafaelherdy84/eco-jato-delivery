@@ -14,8 +14,10 @@ import {
   type CreateBookingInput,
   type LavadorRecord,
   type OsPhotoSummary,
+  type PaymentMode,
   type WasherExtraChargeRecord,
 } from './sheetsService.js';
+import { getBelemNow } from '../utils/dateNormalizer.js';
 import { mercadoPagoService, type PixPaymentResult } from './mercadopago.js';
 import { calendarService, type CalendarEventResult } from './calendarService.js';
 import { notificationService } from './notificationService.js';
@@ -24,19 +26,34 @@ import type { WasherActionStatus } from '../utils/actionLinks.js';
 export interface CreateBookingWithPixResult {
   osCode: string;
   reusedExisting: boolean;
+  paymentMode: PaymentMode;
   record: AgendamentoRecord;
   washer: LavadorRecord;
   commission: CommissionCalculation;
-  pix: PixPaymentResult;
+  pix: PixPaymentResult | null;
+  paymentUrl: string;
   resumoFormatado: string;
 }
 
 export interface PaymentConfirmationDispatchResult {
   alreadyConfirmed: boolean;
+  wasAlreadyScheduled?: boolean;
   record: AgendamentoRecord;
   washer: LavadorRecord;
   commission: CommissionCalculation;
   calendarEvent?: CalendarEventResult;
+}
+
+export interface BookingChargeDispatchResult {
+  alreadyPaid: boolean;
+  record: AgendamentoRecord;
+  pix: PixPaymentResult | null;
+  paymentUrl: string;
+  sentWhatsApp: boolean;
+}
+
+export function buildBookingPaymentUrl(osCode: string): string {
+  return `${env.baseUrl}/pagar/${encodeURIComponent(osCode.trim().toUpperCase())}`;
 }
 
 export async function createBookingWithPix(
@@ -48,11 +65,28 @@ export async function createBookingWithPix(
     referenceDate
   );
 
-  let pix = mercadoPagoService.getCachedPix(record.ID_OS);
+  const meta = await sheetsService.getOsPaymentMeta(record.ID_OS);
+  const paymentMode = sheetsService.inferPaymentMode(record, meta);
+  const paymentUrl = buildBookingPaymentUrl(record.ID_OS);
 
-  if (!pix) {
-    // If reused OS already has MP_Payment_ID from a previous run, try to fetch it first
-    if (reusedExisting && record.MP_Payment_ID) {
+  let pix: PixPaymentResult | null = null;
+  let updatedRecord = record;
+
+  if (paymentMode === 'antecipado') {
+    pix = mercadoPagoService.getCachedPix(record.ID_OS) || null;
+
+    if (!pix && meta?.pixCopiaCola && record.MP_Payment_ID) {
+      pix = {
+        mpPaymentId: record.MP_Payment_ID,
+        status: 'pending',
+        pixCopiaCola: meta.pixCopiaCola,
+        qrCodeBase64: meta.qrCodeBase64 || '',
+        expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        isDemo: mercadoPagoService.isDemo(),
+      };
+    }
+
+    if (!pix && reusedExisting && record.MP_Payment_ID) {
       const existingPayment = await mercadoPagoService.getPaymentById(record.MP_Payment_ID);
       if (existingPayment?.pixCopiaCola) {
         pix = {
@@ -65,24 +99,66 @@ export async function createBookingWithPix(
         };
       }
     }
-  }
 
-  if (!pix) {
-    const description = `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`;
-    pix = await mercadoPagoService.createPixPayment({
-      osCode: record.ID_OS,
-      amount: record.Valor_Total,
-      description,
-      payerName: record.Cliente_Nome,
+    if (!pix) {
+      const description = `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`;
+      pix = await mercadoPagoService.createPixPayment({
+        osCode: record.ID_OS,
+        amount: record.Valor_Total,
+        description,
+        payerName: record.Cliente_Nome,
+      });
+    }
+
+    updatedRecord =
+      record.MP_Payment_ID === pix.mpPaymentId
+        ? record
+        : await sheetsService.updateAgendamento(record.ID_OS, {
+            MP_Payment_ID: pix.mpPaymentId,
+          });
+
+    await sheetsService.setOsPaymentMeta(updatedRecord.ID_OS, {
+      paymentMode,
+      paymentUrl,
+      pixCopiaCola: pix.pixCopiaCola,
+      qrCodeBase64: pix.qrCodeBase64,
     });
-  }
+  } else if (!reusedExisting) {
+    // Agendamento sem pagamento antecipado (antes_servico ou apos_lavagem):
+    // reserva garantida imediatamente + Agenda + avisos oficiais para lavador e cliente!
+    await sheetsService.setOsPaymentMeta(updatedRecord.ID_OS, {
+      paymentMode,
+      paymentUrl,
+    });
 
-  const updatedRecord =
-    record.MP_Payment_ID === pix.mpPaymentId
-      ? record
-      : await sheetsService.updateAgendamento(record.ID_OS, {
-          MP_Payment_ID: pix.mpPaymentId,
-        });
+    try {
+      await calendarService.createAppointmentEvent({
+        record: updatedRecord,
+        washer: preview.washer,
+        commission: preview.commission,
+      });
+    } catch (err) {
+      console.error('[Orchestrator] Erro ao criar evento no Google Agenda (sem antecipação):', err);
+    }
+
+    await Promise.allSettled([
+      notificationService.sendWasherConfirmationEmail({
+        record: updatedRecord,
+        washer: preview.washer,
+        commission: preview.commission,
+      }),
+      notificationService.notifyWasherNewBookingWhatsApp({
+        record: updatedRecord,
+        washer: preview.washer,
+        commission: preview.commission,
+      }),
+      notificationService.notifyCustomerBookingScheduledDeferred({
+        record: updatedRecord,
+        washer: preview.washer,
+        paymentMode,
+      }),
+    ]);
+  }
 
   const washerFullName = `${preview.washer.Nome} ${preview.washer.Sobrenome}`.trim();
   const extrasText = updatedRecord.Extras_Adicionais
@@ -91,6 +167,13 @@ export async function createBookingWithPix(
   const cupomText = updatedRecord.Cupom_Aplicado
     ? `\n🏷️ *Cupom:* ${updatedRecord.Cupom_Aplicado}`
     : '';
+
+  const footerLine =
+    paymentMode === 'apos_lavagem'
+      ? `✨ *1ª Lavagem com Pagamento Posterior:* horário garantido! Você não paga nada agora — enviaremos o Pix oficial da Eco Jato aqui após concluirmos a lavagem. 💚`
+      : paymentMode === 'antes_servico'
+        ? `💳 *Pagamento sem antecipação:* horário garantido! Você não precisa pagar agora — enviaremos o Pix oficial da Eco Jato aqui antes de iniciar o serviço. 💚`
+        : `Vou te mandar o código *Pix Copia e Cola* na próxima mensagem pra ficar bem fácil de copiar! Assim que o pagamento cair, já confirmo automaticamente por aqui. 💚`;
 
   const resumoFormatado = [
     `🧾 *Resumo do seu agendamento — Eco Jato Delivery*`,
@@ -104,17 +187,144 @@ export async function createBookingWithPix(
     `🛵 *Lavador:* ${washerFullName} (${preview.washer.Moto_Modelo} ${preview.washer.Cor})`,
     `💧 *Lembrete:* deixe 1 ponto de água (torneira) e 1 tomada 110V acessíveis no local.`,
     ``,
-    `Vou te mandar o código *Pix Copia e Cola* na próxima mensagem pra ficar bem fácil de copiar! Assim que o pagamento cair, já confirmo automaticamente por aqui. 💚`,
+    footerLine,
   ].join('\n');
 
   return {
     osCode: updatedRecord.ID_OS,
     reusedExisting,
+    paymentMode,
     record: updatedRecord,
     washer: preview.washer,
     commission: preview.commission,
     pix,
+    paymentUrl,
     resumoFormatado,
+  };
+}
+
+/**
+ * Gera (ou reaproveita) o Pix oficial Mercado Pago da OS e dispara o link + Pix Copia e Cola
+ * exclusivamente pelo WhatsApp oficial da Eco Jato para o cliente.
+ */
+export async function generateOrSendBookingCharge(params: {
+  osCode: string;
+  trigger: 'en_route' | 'arrival' | 'post_wash' | 'manual';
+  idMoto?: string;
+}): Promise<BookingChargeDispatchResult> {
+  const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  if (!existing) {
+    throw new Error(`OS ${params.osCode} não encontrada.`);
+  }
+  if (params.idMoto && existing.Unidade_Moto.toUpperCase() !== params.idMoto.trim().toUpperCase()) {
+    throw new Error('Esta OS pertence a outra unidade móvel.');
+  }
+  if (INACTIVE_BOOKING_STATUSES.has(existing.Status_OS.toLowerCase())) {
+    throw new Error(`Não é possível cobrar uma OS com status ${existing.Status_OS}.`);
+  }
+
+  const paymentUrl = buildBookingPaymentUrl(existing.ID_OS);
+  const payLower = existing.Status_Pagamento.toLowerCase();
+  if (payLower === 'pago' || payLower === 'approved') {
+    return {
+      alreadyPaid: true,
+      record: existing,
+      pix: null,
+      paymentUrl,
+      sentWhatsApp: false,
+    };
+  }
+
+  const meta = await sheetsService.getOsPaymentMeta(existing.ID_OS);
+  const paymentMode = sheetsService.inferPaymentMode(existing, meta);
+  let pix = mercadoPagoService.getCachedPix(existing.ID_OS);
+
+  if (!pix && meta?.pixCopiaCola && existing.MP_Payment_ID) {
+    pix = {
+      mpPaymentId: existing.MP_Payment_ID,
+      status: 'pending',
+      pixCopiaCola: meta.pixCopiaCola,
+      qrCodeBase64: meta.qrCodeBase64 || '',
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      isDemo: mercadoPagoService.isDemo(),
+    };
+  }
+
+  if (!pix && existing.MP_Payment_ID && !mercadoPagoService.isDemo()) {
+    try {
+      const mp = await mercadoPagoService.getPaymentById(existing.MP_Payment_ID);
+      if (mp && mp.status === 'approved') {
+        const confirmed = await confirmPaymentAndDispatch({
+          idOs: existing.ID_OS,
+          mpPaymentId: mp.id,
+        });
+        return {
+          alreadyPaid: true,
+          record: confirmed.record,
+          pix: null,
+          paymentUrl,
+          sentWhatsApp: false,
+        };
+      }
+      if (mp && mp.status === 'pending' && mp.pixCopiaCola) {
+        pix = {
+          mpPaymentId: mp.id,
+          status: mp.status,
+          pixCopiaCola: mp.pixCopiaCola,
+          qrCodeBase64: mp.qrCodeBase64 || '',
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          isDemo: false,
+        };
+      }
+    } catch {
+      // Fall through and create fresh Pix
+    }
+  }
+
+  if (!pix) {
+    const description = `Eco Jato Delivery (${existing.ID_OS}) - ${existing.Servico}`;
+    pix = await mercadoPagoService.createPixPayment({
+      osCode: existing.ID_OS,
+      amount: existing.Valor_Total,
+      description,
+      payerName: existing.Cliente_Nome,
+    });
+  }
+
+  const updated =
+    existing.MP_Payment_ID === pix.mpPaymentId
+      ? existing
+      : await sheetsService.updateAgendamento(existing.ID_OS, {
+          MP_Payment_ID: pix.mpPaymentId,
+        });
+
+  await sheetsService.setOsPaymentMeta(updated.ID_OS, {
+    paymentMode,
+    paymentUrl,
+    pixCopiaCola: pix.pixCopiaCola,
+    qrCodeBase64: pix.qrCodeBase64,
+    chargeSentAt: getBelemNow().isoDateTime,
+  });
+
+  let sentWhatsApp = false;
+  try {
+    await notificationService.sendCustomerBookingPaymentChargeWhatsApp({
+      record: updated,
+      paymentUrl,
+      pixCopiaCola: pix.pixCopiaCola,
+      trigger: params.trigger,
+    });
+    sentWhatsApp = true;
+  } catch (err) {
+    console.error('[Orchestrator] Erro ao enviar cobrança Pix da OS pelo WhatsApp da Eco Jato:', err);
+  }
+
+  return {
+    alreadyPaid: false,
+    record: updated,
+    pix,
+    paymentUrl,
+    sentWhatsApp,
   };
 }
 
@@ -127,6 +337,30 @@ export async function confirmPaymentAndDispatch(params: {
   if (confirmation.alreadyConfirmed) {
     return {
       alreadyConfirmed: true,
+      wasAlreadyScheduled: confirmation.wasAlreadyScheduled,
+      record: confirmation.record,
+      washer: confirmation.washer,
+      commission: confirmation.commission,
+    };
+  }
+
+  // Se a OS já havia sido agendada sem antecipação (antes_servico / apos_lavagem),
+  // Agenda e avisos de reserva já foram enviados no ato do agendamento -> envia só confirmação de pagamento!
+  if (confirmation.wasAlreadyScheduled) {
+    await Promise.allSettled([
+      notificationService.notifyCustomerPaymentConfirmed({
+        record: confirmation.record,
+        washer: confirmation.washer,
+      }),
+      notificationService.notifyWasherBookingPaidWhatsApp({
+        washer: confirmation.washer,
+        record: confirmation.record,
+      }),
+    ]);
+
+    return {
+      alreadyConfirmed: false,
+      wasAlreadyScheduled: true,
       record: confirmation.record,
       washer: confirmation.washer,
       commission: confirmation.commission,
@@ -164,6 +398,7 @@ export async function confirmPaymentAndDispatch(params: {
 
   return {
     alreadyConfirmed: false,
+    wasAlreadyScheduled: false,
     record: confirmation.record,
     washer: confirmation.washer,
     commission: confirmation.commission,
@@ -188,7 +423,12 @@ export async function handleWasherOperationalAction(params: {
   osCode: string;
   status: WasherActionStatus;
   requirePhotos?: boolean;
-}): Promise<{ record: AgendamentoRecord; washer: LavadorRecord; changed: boolean }> {
+}): Promise<{
+  record: AgendamentoRecord;
+  washer: LavadorRecord;
+  changed: boolean;
+  chargeSent?: boolean;
+}> {
   const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
   if (!existing) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
@@ -196,7 +436,7 @@ export async function handleWasherOperationalAction(params: {
 
   const washer = await sheetsService.findLavadorByMotoId(existing.Unidade_Moto);
   if (existing.Status_OS === params.status) {
-    return { record: existing, washer, changed: false };
+    return { record: existing, washer, changed: false, chargeSent: false };
   }
 
   const shouldCheckPhotos =
@@ -212,18 +452,50 @@ export async function handleWasherOperationalAction(params: {
     Status_OS: params.status,
   });
 
+  let chargeSent = false;
+  const meta = await sheetsService.getOsPaymentMeta(updated.ID_OS);
+  const paymentMode = sheetsService.inferPaymentMode(updated, meta);
+  const isUnpaid =
+    updated.Status_Pagamento.toLowerCase() !== 'pago' &&
+    updated.Status_Pagamento.toLowerCase() !== 'approved';
+
   if (params.status === 'em_deslocamento') {
     await notificationService.notifyCustomerWasherEnRoute({
       record: updated,
       washer,
     });
+    // Se pagamento for antes do serviço (não pós-pago), dispara Pix oficial automaticamente ao sair a caminho!
+    const settings = await sheetsService.getOperationalSettings();
+    if (isUnpaid && paymentMode === 'antes_servico' && settings.autoChargeOnEnRoute) {
+      try {
+        const charge = await generateOrSendBookingCharge({
+          osCode: updated.ID_OS,
+          trigger: 'en_route',
+        });
+        chargeSent = charge.sentWhatsApp;
+      } catch (err) {
+        console.error('[Orchestrator] Falha ao enviar cobrança automática em deslocamento:', err);
+      }
+    }
   } else if (params.status === 'concluido') {
     await notificationService.notifyCustomerWashCompleted({
       record: updated,
     });
+    // Se ainda não estiver pago (ex.: 1ª lavagem pós-paga), dispara cobrança Pix oficial automaticamente!
+    if (isUnpaid) {
+      try {
+        const charge = await generateOrSendBookingCharge({
+          osCode: updated.ID_OS,
+          trigger: 'post_wash',
+        });
+        chargeSent = charge.sentWhatsApp;
+      } catch (err) {
+        console.error('[Orchestrator] Falha ao enviar cobrança pós-lavagem:', err);
+      }
+    }
   }
 
-  return { record: updated, washer, changed: true };
+  return { record: updated, washer, changed: true, chargeSent };
 }
 
 const arrivalCooldownMap = new Map<string, number>();
@@ -232,7 +504,12 @@ const ARRIVAL_COOLDOWN_MS = 2 * 60 * 1000;
 export async function notifyCustomerWasherArrivedAction(params: {
   osCode: string;
   idMoto: string;
-}): Promise<{ record: AgendamentoRecord; washer: LavadorRecord; sent: boolean }> {
+}): Promise<{
+  record: AgendamentoRecord;
+  washer: LavadorRecord;
+  sent: boolean;
+  chargeSent: boolean;
+}> {
   const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
   if (!existing) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
@@ -255,7 +532,27 @@ export async function notifyCustomerWasherArrivedAction(params: {
   await notificationService.notifyCustomerWasherArrived({ record: existing, washer });
   arrivalCooldownMap.set(existing.ID_OS, now);
 
-  return { record: existing, washer, sent: true };
+  let chargeSent = false;
+  const meta = await sheetsService.getOsPaymentMeta(existing.ID_OS);
+  const paymentMode = sheetsService.inferPaymentMode(existing, meta);
+  const isUnpaid =
+    existing.Status_Pagamento.toLowerCase() !== 'pago' &&
+    existing.Status_Pagamento.toLowerCase() !== 'approved';
+
+  // Se o pagamento for antes de iniciar e ainda estiver pendente, envia/reenvia o Pix oficial na chegada!
+  if (isUnpaid && paymentMode === 'antes_servico') {
+    try {
+      const charge = await generateOrSendBookingCharge({
+        osCode: existing.ID_OS,
+        trigger: 'arrival',
+      });
+      chargeSent = charge.sentWhatsApp;
+    } catch (err) {
+      console.error('[Orchestrator] Falha ao enviar cobrança automática na chegada:', err);
+    }
+  }
+
+  return { record: existing, washer, sent: true, chargeSent };
 }
 
 export interface CreateFieldExtraWithPixResult {
