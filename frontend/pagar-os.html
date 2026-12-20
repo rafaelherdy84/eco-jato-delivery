@@ -24,22 +24,25 @@
     body {
       margin: 0;
       font-family: 'Inter', system-ui, sans-serif;
-      background: linear-gradient(155deg, #054a26 0%, #0891af 46%, #f3f9fa 46%, #f3f9fa 100%);
+      background:
+        radial-gradient(600px 420px at 85% 15%, rgba(25, 170, 208, 0.28), transparent 65%),
+        radial-gradient(500px 380px at 15% 88%, rgba(101, 168, 52, 0.2), transparent 65%),
+        linear-gradient(145deg, #032614 0%, #054a26 48%, #076c84 100%);
       min-height: 100vh;
       color: var(--ink);
-      padding: 20px 14px 40px;
+      padding: 28px 16px;
       display: flex;
       justify-content: center;
-      align-items: flex-start;
+      align-items: center;
     }
     .checkout-card {
       width: 100%;
       max-width: 440px;
       background: #fff;
       border-radius: 24px;
-      padding: 24px 20px;
-      box-shadow: 0 22px 48px rgba(5, 74, 38, 0.18);
-      margin-top: 12px;
+      padding: 26px 22px;
+      box-shadow: 0 28px 60px rgba(0, 0, 0, 0.32);
+      border: 1px solid rgba(255, 255, 255, 0.14);
     }
     .brand {
       display: flex;
@@ -124,22 +127,54 @@
       padding: 14px 16px;
       border: none;
       border-radius: 12px;
-      background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
+      background: #054a26;
       color: #fff;
-      font-family: inherit;
+      font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
       font-size: 15px;
       font-weight: 700;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background 0.16s ease;
     }
-    .btn.secondary { background: #d97706; margin-top: 8px; }
+    .btn:hover { background: #032614; }
+    .btn.secondary { background: #0891af; margin-top: 8px; }
+    .btn.secondary:hover { background: #06738d; }
     .hidden { display: none !important; }
     .footer-note {
-      margin-top: 16px;
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid #e4eeea;
       text-align: center;
       font-size: 12px;
       color: var(--muted);
+      line-height: 1.5;
     }
-    .footer-note a { color: var(--aqua); font-weight: 700; text-decoration: none; }
+    .footer-lock {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .footer-lock svg { width: 14px; height: 14px; color: #054a26; flex-shrink: 0; }
+    .back-site-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #f8fbfa;
+      color: var(--forest);
+      font-weight: 700;
+      font-size: 12.5px;
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .back-site-btn:hover { background: #eef6f3; border-color: #054a26; }
   </style>
 </head>
 <body>
@@ -152,7 +187,7 @@
       </div>
     </div>
 
-    <div id="os-status-box" class="status-box pending">⏳ Carregando dados do pagamento...</div>
+    <div id="os-status-box" class="status-box pending">Carregando dados do pagamento...</div>
 
     <div id="os-content" class="hidden">
       <div class="summary">
@@ -171,14 +206,19 @@
           <img id="os-qr-img" alt="QR Code Pix Oficial Eco Jato" />
         </div>
         <textarea id="os-pix-code" class="pix-code" rows="3" readonly></textarea>
-        <button type="button" id="os-copy-btn" class="btn">📋 Copiar Código Pix Copia e Cola</button>
-        <button type="button" id="os-demo-pay-btn" class="btn secondary hidden">⚡ [Modo Demo] Simular Pagamento Pix</button>
+        <button type="button" id="os-copy-btn" class="btn">Copiar Código Pix Copia e Cola</button>
+        <button type="button" id="os-demo-pay-btn" class="btn secondary hidden">[Modo Demo] Simular Pagamento Pix</button>
       </div>
     </div>
 
     <div class="footer-note">
-      🔒 Pagamento 100% oficial <strong>Eco Jato Delivery</strong> confirmado automaticamente pelo Mercado Pago.<br />
-      <a href="/">Ir para o site Eco Jato Delivery</a>
+      <div class="footer-lock">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>Pagamento 100% oficial <strong>Eco Jato Delivery</strong> via Mercado Pago.</span>
+      </div>
+      <div>
+        <a href="/" class="back-site-btn">← Ir para o site Eco Jato Delivery</a>
+      </div>
     </div>
   </main>
 

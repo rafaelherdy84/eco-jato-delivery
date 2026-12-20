@@ -75,9 +75,13 @@
     paymentModesList: document.getElementById('payment-modes-list'),
     postpaidEligibilityNote: document.getElementById('postpaid-eligibility-note'),
     formErrorBox: document.getElementById('form-error-box'),
+    mobileSubmitWrap: document.getElementById('mobile-submit-wrap'),
     submitMobileBtn: document.getElementById('submit-booking-btn-mobile'),
+    mobileSubmitSubnote: document.getElementById('mobile-submit-subnote'),
     submitDesktopBtn: document.getElementById('submit-booking-btn-desktop'),
+    desktopSubmitSubnote: document.getElementById('desktop-submit-subnote'),
     mobileBarCta: document.getElementById('mobile-bar-cta'),
+    mobileBarLabel: document.getElementById('mobile-bar-label'),
     mobileBarTotal: document.getElementById('mobile-bar-total'),
     summaryContent: document.getElementById('summary-content'),
     summarySubtotal: document.getElementById('summary-subtotal'),
@@ -209,13 +213,16 @@
       card.tabIndex = 0;
 
       const badgeHtml = service.highlightBadge
-        ? `<div class="service-badge">⭐ ${service.highlightBadge}</div>`
+        ? `<div class="service-badge"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l7.1-1.01L12 2z"/></svg><span>${service.highlightBadge}</span></div>`
         : '';
 
       card.innerHTML = `
         ${badgeHtml}
         <div class="service-top">
-          <div class="service-title">${service.officialName}</div>
+          <div class="service-title-wrap">
+            <span class="radio-dot" aria-hidden="true"></span>
+            <div class="service-title">${service.officialName}</div>
+          </div>
           <div class="service-price">${formatBRL(service.price)}</div>
         </div>
         <p class="service-desc">${service.shortDescription}</p>
@@ -345,7 +352,7 @@
       btn.disabled = !isAvailable;
 
       if (isAvailable) {
-        btn.innerHTML = `${slot}<span class="slot-reason">Livre</span>`;
+        btn.innerHTML = `<span class="slot-time-row"><span class="slot-dot" aria-hidden="true"></span><span>${slot}</span></span>`;
         btn.addEventListener('click', () => {
           state.selectedSlot = slot;
           renderSlots(availability);
@@ -358,7 +365,7 @@
             ? 'Ocupado'
             : 'Bloqueado';
         btn.title = reason || 'Indisponível';
-        btn.innerHTML = `${slot}<span class="slot-reason">${shortReason}</span>`;
+        btn.innerHTML = `<span>${slot}</span><span class="slot-reason">${shortReason}</span>`;
       }
 
       els.slotsGrid.appendChild(btn);
@@ -384,8 +391,17 @@
       );
     }
     if (state.selectedDate) {
+      const slotHtml = state.selectedSlot
+        ? `<strong>${formatIsoToBr(state.selectedDate)} às ${state.selectedSlot}</strong>`
+        : `<span class="slot-pending-pill">Escolha o horário</span>`;
       lines.push(
-        `<div class="summary-item muted"><span>📅 Data / Horário</span><strong>${formatIsoToBr(state.selectedDate)}${state.selectedSlot ? ` às ${state.selectedSlot}` : ' (selecione horário)'}</strong></div>`
+        `<div class="summary-schedule-row">
+          <span class="summary-schedule-label">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            <span>${state.selectedSlot ? 'Agendamento' : formatIsoToBr(state.selectedDate)}</span>
+          </span>
+          ${slotHtml}
+        </div>`
       );
     }
 
@@ -466,24 +482,54 @@
     if (loading) {
       return state.selectedPaymentMode === 'antecipado'
         ? 'Gerando Pix...'
-        : 'Confirmando Agendamento...';
+        : 'Confirmando agendamento...';
     }
     if (state.selectedPaymentMode === 'apos_lavagem') {
-      return '✨ Confirmar 1ª Lavagem (Pagar Após Concluir)';
+      return 'Confirmar 1ª lavagem';
     }
     if (state.selectedPaymentMode === 'antes_servico') {
-      return '✅ Confirmar Agendamento (Sem Pagar Agora)';
+      return 'Confirmar agendamento';
     }
-    return '⚡ Gerar Pix e Reservar Horário';
+    return 'Gerar Pix e reservar';
+  }
+
+  function getSubmitSubnote() {
+    if (state.selectedPaymentMode === 'apos_lavagem') {
+      return '1ª lavagem • Pague via Pix oficial somente após concluir';
+    }
+    if (state.selectedPaymentMode === 'antes_servico') {
+      return 'Sem pagar agora • Pix oficial antes de iniciar o serviço';
+    }
+    return 'QR Code e código Pix Copia e Cola gerados imediatamente';
   }
 
   function updateSubmitButtonLabels(loading = false) {
     const label = getSubmitButtonLabel(loading);
+    const subnote = getSubmitSubnote();
     els.submitMobileBtn.textContent = label;
     els.submitDesktopBtn.textContent = label;
+    if (els.mobileSubmitSubnote) els.mobileSubmitSubnote.textContent = subnote;
+    if (els.desktopSubmitSubnote) els.desktopSubmitSubnote.textContent = subnote;
+    if (els.mobileBarLabel) {
+      els.mobileBarLabel.textContent =
+        state.selectedPaymentMode === 'antecipado'
+          ? 'Pagar agora via Pix'
+          : state.selectedPaymentMode === 'apos_lavagem'
+            ? 'Pague após concluir'
+            : 'Sem pagar agora';
+    }
     els.mobileBarCta.textContent =
       state.selectedPaymentMode === 'antecipado' ? 'Gerar Pix →' : 'Confirmar →';
   }
+
+  const PAY_ICONS = {
+    antes_servico:
+      '<svg class="pay-mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+    apos_lavagem:
+      '<svg class="pay-mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+    antecipado:
+      '<svg class="pay-mode-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  };
 
   function renderPaymentModes() {
     if (!els.paymentModesList) return;
@@ -491,8 +537,9 @@
     if (state.settings.allowBookingWithoutPrepayment) {
       options.push({
         id: 'antes_servico',
-        title: '💳 Agendar agora e pagar antes de iniciar',
-        badge: 'Padrão • Sem Pagar Agora',
+        title: 'Agendar agora e pagar antes de iniciar',
+        badge: 'Recomendado • Sem pagar agora',
+        badgeTone: '',
         desc: 'Reserve seu horário gratuitamente agora. Enviaremos o link e código Pix oficial da Eco Jato no seu WhatsApp quando o lavador sair a caminho ou chegar no local.',
         disabled: false,
       });
@@ -500,8 +547,9 @@
     if (state.settings.allowPostpaidForNewCustomers) {
       options.push({
         id: 'apos_lavagem',
-        title: '✨ Pagar somente após a lavagem concluída',
-        badge: state.postpaidEligible ? 'Exclusivo 1ª Lavagem' : 'Somente Novos Clientes',
+        title: 'Pagar somente após a lavagem concluída',
+        badge: state.postpaidEligible ? 'Exclusivo 1ª lavagem' : 'Somente novos clientes',
+        badgeTone: state.postpaidEligible ? 'leaf' : 'muted',
         desc: state.postpaidEligible
           ? 'Sua primeira lavagem com a Eco Jato? Confira o carro pronto e brilhando antes de pagar! O Pix oficial chega no seu WhatsApp após a conclusão.'
           : 'Este benefício é exclusivo para a primeira lavagem de novos clientes. Use "Pagar antes de iniciar" ou "Pagar agora via Pix".',
@@ -510,9 +558,10 @@
     }
     options.push({
       id: 'antecipado',
-      title: '⚡ Pagar agora via Pix',
+      title: 'Pagar agora via Pix',
       badge: '',
-      desc: 'Prefere já deixar pago agora? Geramos o QR Code e código Pix Copia e Cola imediatamente.',
+      badgeTone: '',
+      desc: 'Prefere já deixar quitado agora? Geramos o QR Code e código Pix Copia e Cola imediatamente aqui na tela.',
       disabled: false,
     });
 
@@ -530,15 +579,18 @@
           class="pay-mode-card ${state.selectedPaymentMode === opt.id ? 'selected' : ''} ${opt.disabled ? 'disabled' : ''}"
           data-payment-mode="${opt.id}"
           ${opt.disabled ? 'disabled' : ''}>
-          <div class="pay-mode-top">
-            <span class="pay-mode-title">${opt.title}</span>
-            ${
-              opt.badge
-                ? `<span class="pay-mode-badge ${opt.disabled ? 'muted' : ''}">${opt.badge}</span>`
-                : ''
-            }
+          <span class="radio-dot" aria-hidden="true"></span>
+          <div class="pay-mode-body">
+            <div class="pay-mode-top">
+              <span class="pay-mode-title">${PAY_ICONS[opt.id] || ''}<span>${opt.title}</span></span>
+              ${
+                opt.badge
+                  ? `<span class="pay-mode-badge ${opt.badgeTone}">${opt.badge}</span>`
+                  : ''
+              }
+            </div>
+            <p class="pay-mode-desc">${opt.desc}</p>
           </div>
-          <p class="pay-mode-desc">${opt.desc}</p>
         </button>
       `
       )
@@ -1284,5 +1336,32 @@
     }
   }
 
+  function initSmartMobileBar() {
+    if (!els.mobileStickyBar) return;
+    const agendarSection = document.getElementById('agendar');
+    if (!agendarSection) return;
+
+    const updateBarVisibility = () => {
+      if (els.bookingView.classList.contains('hidden')) {
+        els.mobileStickyBar.classList.add('is-hidden');
+        return;
+      }
+      const agendarRect = agendarSection.getBoundingClientRect();
+      const enteredBooking = agendarRect.top <= window.innerHeight - 120;
+      let inlineSubmitVisible = false;
+      if (els.mobileSubmitWrap) {
+        const submitRect = els.mobileSubmitWrap.getBoundingClientRect();
+        inlineSubmitVisible = submitRect.top < window.innerHeight - 24 && submitRect.bottom > 0;
+      }
+      const shouldShow = enteredBooking && !inlineSubmitVisible;
+      els.mobileStickyBar.classList.toggle('is-hidden', !shouldShow);
+    };
+
+    window.addEventListener('scroll', updateBarVisibility, { passive: true });
+    window.addEventListener('resize', updateBarVisibility, { passive: true });
+    updateBarVisibility();
+  }
+
+  initSmartMobileBar();
   init();
 })();

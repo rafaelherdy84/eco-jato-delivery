@@ -52,17 +52,21 @@ h1, h2, h3, strong {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background: linear-gradient(145deg, #054a26 0%, #0891af 100%);
+  padding: 24px 16px;
+  background:
+    radial-gradient(600px 420px at 85% 15%, rgba(25, 170, 208, 0.28), transparent 65%),
+    radial-gradient(500px 380px at 15% 88%, rgba(101, 168, 52, 0.2), transparent 65%),
+    linear-gradient(145deg, #032614 0%, #054a26 48%, #076c84 100%);
 }
 
 .login-card {
   width: 100%;
-  max-width: 420px;
+  max-width: 424px;
   background: var(--card);
-  border-radius: 22px;
-  padding: 26px 22px;
-  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.25);
+  border-radius: 24px;
+  padding: 28px 24px;
+  box-shadow: 0 28px 60px rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .login-brand {
@@ -252,12 +256,13 @@ h1, h2, h3, strong {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #054a26 0%, #0891af 100%);
+  background: #054a26;
   color: #fff;
+  box-shadow: 0 6px 18px rgba(5, 74, 38, 0.22);
 }
 
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: #032614;
 }
 
 .btn-success {
