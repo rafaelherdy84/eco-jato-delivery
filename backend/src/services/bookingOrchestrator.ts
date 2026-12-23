@@ -18,10 +18,19 @@ import {
   type WasherExtraChargeRecord,
 } from './sheetsService.js';
 import { getBelemNow } from '../utils/dateNormalizer.js';
-import { mercadoPagoService, type PixPaymentResult } from './mercadopago.js';
+import { isPixExpired, mercadoPagoService, type PixPaymentResult } from './mercadopago.js';
 import { calendarService, type CalendarEventResult } from './calendarService.js';
 import { notificationService } from './notificationService.js';
 import type { WasherActionStatus } from '../utils/actionLinks.js';
+
+async function settleAndLog(context: string, tasks: Array<Promise<unknown>>): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  for (const r of results) {
+    if (r.status === 'rejected') {
+      console.error(`[Orchestrator] Erro em efeito colateral (${context}):`, r.reason);
+    }
+  }
+}
 
 export interface CreateBookingWithPixResult {
   osCode: string;
@@ -38,6 +47,7 @@ export interface CreateBookingWithPixResult {
 export interface PaymentConfirmationDispatchResult {
   alreadyConfirmed: boolean;
   wasAlreadyScheduled?: boolean;
+  latePaymentOnInactive?: boolean;
   record: AgendamentoRecord;
   washer: LavadorRecord;
   commission: CommissionCalculation;
@@ -74,40 +84,63 @@ export async function createBookingWithPix(
 
   if (paymentMode === 'antecipado') {
     pix = mercadoPagoService.getCachedPix(record.ID_OS) || null;
+    const nextAttempt = (meta?.pixAttempt || 0) + 1;
 
-    if (!pix && meta?.pixCopiaCola && record.MP_Payment_ID) {
+    if (!pix && meta?.pixCopiaCola && record.MP_Payment_ID && !isPixExpired(meta.pixExpiresAt)) {
       pix = {
         mpPaymentId: record.MP_Payment_ID,
         status: 'pending',
         pixCopiaCola: meta.pixCopiaCola,
         qrCodeBase64: meta.qrCodeBase64 || '',
-        expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        expiresAt: meta.pixExpiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
         isDemo: mercadoPagoService.isDemo(),
       };
     }
 
     if (!pix && reusedExisting && record.MP_Payment_ID) {
       const existingPayment = await mercadoPagoService.getPaymentById(record.MP_Payment_ID);
-      if (existingPayment?.pixCopiaCola) {
+      if (
+        existingPayment?.status === 'pending' &&
+        existingPayment.pixCopiaCola &&
+        !isPixExpired(existingPayment.dateOfExpiration)
+      ) {
         pix = {
           mpPaymentId: existingPayment.id,
           status: existingPayment.status,
           pixCopiaCola: existingPayment.pixCopiaCola,
           qrCodeBase64: existingPayment.qrCodeBase64 || '',
-          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          expiresAt:
+            existingPayment.dateOfExpiration || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
           isDemo: mercadoPagoService.isDemo(),
         };
       }
     }
 
+    let generatedNewPix = false;
     if (!pix) {
       const description = `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`;
-      pix = await mercadoPagoService.createPixPayment({
-        osCode: record.ID_OS,
-        amount: record.Valor_Total,
-        description,
-        payerName: record.Cliente_Nome,
-      });
+      const chargeAmount = await sheetsService.getRemainingOsChargeAmount(record);
+      try {
+        pix = await mercadoPagoService.createPixPayment({
+          osCode: record.ID_OS,
+          amount: chargeAmount,
+          description,
+          payerName: record.Cliente_Nome,
+          attempt: nextAttempt,
+          forceNew: nextAttempt > 1,
+        });
+        generatedNewPix = true;
+      } catch (err) {
+        // Evita OS órfã travando horário quando falha a geração inicial do Pix no Mercado Pago
+        if (!reusedExisting && !record.MP_Payment_ID) {
+          try {
+            await sheetsService.cancelAgendamento(record.ID_OS);
+          } catch {
+            // best effort
+          }
+        }
+        throw err;
+      }
     }
 
     updatedRecord =
@@ -122,6 +155,8 @@ export async function createBookingWithPix(
       paymentUrl,
       pixCopiaCola: pix.pixCopiaCola,
       qrCodeBase64: pix.qrCodeBase64,
+      pixExpiresAt: pix.expiresAt,
+      pixAttempt: generatedNewPix ? nextAttempt : meta?.pixAttempt || 1,
     });
   } else if (!reusedExisting) {
     // Agendamento sem pagamento antecipado (antes_servico ou apos_lavagem):
@@ -141,7 +176,7 @@ export async function createBookingWithPix(
       console.error('[Orchestrator] Erro ao criar evento no Google Agenda (sem antecipação):', err);
     }
 
-    await Promise.allSettled([
+    await settleAndLog(`deferred-booking:${updatedRecord.ID_OS}`, [
       notificationService.sendWasherConfirmationEmail({
         record: updatedRecord,
         washer: preview.washer,
@@ -211,8 +246,9 @@ export async function generateOrSendBookingCharge(params: {
   osCode: string;
   trigger: 'en_route' | 'arrival' | 'post_wash' | 'manual';
   idMoto?: string;
+  skipWhatsApp?: boolean;
 }): Promise<BookingChargeDispatchResult> {
-  const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  const existing = await sheetsService.findAgendamentoByOsCode(params.osCode);
   if (!existing) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
   }
@@ -237,15 +273,18 @@ export async function generateOrSendBookingCharge(params: {
 
   const meta = await sheetsService.getOsPaymentMeta(existing.ID_OS);
   const paymentMode = sheetsService.inferPaymentMode(existing, meta);
+  const chargeAmount = await sheetsService.getRemainingOsChargeAmount(existing);
+  const nextAttempt = (meta?.pixAttempt || 0) + 1;
+
   let pix = mercadoPagoService.getCachedPix(existing.ID_OS);
 
-  if (!pix && meta?.pixCopiaCola && existing.MP_Payment_ID) {
+  if (!pix && meta?.pixCopiaCola && existing.MP_Payment_ID && !isPixExpired(meta.pixExpiresAt)) {
     pix = {
       mpPaymentId: existing.MP_Payment_ID,
       status: 'pending',
       pixCopiaCola: meta.pixCopiaCola,
       qrCodeBase64: meta.qrCodeBase64 || '',
-      expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      expiresAt: meta.pixExpiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       isDemo: mercadoPagoService.isDemo(),
     };
   }
@@ -266,13 +305,19 @@ export async function generateOrSendBookingCharge(params: {
           sentWhatsApp: false,
         };
       }
-      if (mp && mp.status === 'pending' && mp.pixCopiaCola) {
+      if (
+        mp &&
+        mp.status === 'pending' &&
+        mp.pixCopiaCola &&
+        !isPixExpired(mp.dateOfExpiration) &&
+        Math.abs((mp.transactionAmount || 0) - chargeAmount) < 0.02
+      ) {
         pix = {
           mpPaymentId: mp.id,
           status: mp.status,
           pixCopiaCola: mp.pixCopiaCola,
           qrCodeBase64: mp.qrCodeBase64 || '',
-          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          expiresAt: mp.dateOfExpiration || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
           isDemo: false,
         };
       }
@@ -281,14 +326,18 @@ export async function generateOrSendBookingCharge(params: {
     }
   }
 
+  let generatedNewPix = false;
   if (!pix) {
     const description = `Eco Jato Delivery (${existing.ID_OS}) - ${existing.Servico}`;
     pix = await mercadoPagoService.createPixPayment({
       osCode: existing.ID_OS,
-      amount: existing.Valor_Total,
+      amount: chargeAmount,
       description,
       payerName: existing.Cliente_Nome,
+      attempt: nextAttempt,
+      forceNew: nextAttempt > 1,
     });
+    generatedNewPix = true;
   }
 
   const updated =
@@ -303,20 +352,24 @@ export async function generateOrSendBookingCharge(params: {
     paymentUrl,
     pixCopiaCola: pix.pixCopiaCola,
     qrCodeBase64: pix.qrCodeBase64,
-    chargeSentAt: getBelemNow().isoDateTime,
+    pixExpiresAt: pix.expiresAt,
+    pixAttempt: generatedNewPix ? nextAttempt : meta?.pixAttempt || 1,
+    ...(params.skipWhatsApp ? {} : { chargeSentAt: getBelemNow().isoDateTime }),
   });
 
   let sentWhatsApp = false;
-  try {
-    await notificationService.sendCustomerBookingPaymentChargeWhatsApp({
-      record: updated,
-      paymentUrl,
-      pixCopiaCola: pix.pixCopiaCola,
-      trigger: params.trigger,
-    });
-    sentWhatsApp = true;
-  } catch (err) {
-    console.error('[Orchestrator] Erro ao enviar cobrança Pix da OS pelo WhatsApp da Eco Jato:', err);
+  if (!params.skipWhatsApp) {
+    try {
+      await notificationService.sendCustomerBookingPaymentChargeWhatsApp({
+        record: { ...updated, Valor_Total: chargeAmount },
+        paymentUrl,
+        pixCopiaCola: pix.pixCopiaCola,
+        trigger: params.trigger,
+      });
+      sentWhatsApp = true;
+    } catch (err) {
+      console.error('[Orchestrator] Erro ao enviar cobrança Pix da OS pelo WhatsApp da Eco Jato:', err);
+    }
   }
 
   return {
@@ -338,6 +391,7 @@ export async function confirmPaymentAndDispatch(params: {
     return {
       alreadyConfirmed: true,
       wasAlreadyScheduled: confirmation.wasAlreadyScheduled,
+      latePaymentOnInactive: confirmation.latePaymentOnInactive,
       record: confirmation.record,
       washer: confirmation.washer,
       commission: confirmation.commission,
@@ -347,7 +401,7 @@ export async function confirmPaymentAndDispatch(params: {
   // Se a OS já havia sido agendada sem antecipação (antes_servico / apos_lavagem),
   // Agenda e avisos de reserva já foram enviados no ato do agendamento -> envia só confirmação de pagamento!
   if (confirmation.wasAlreadyScheduled) {
-    await Promise.allSettled([
+    await settleAndLog(`payment-confirmed-deferred:${confirmation.record.ID_OS}`, [
       notificationService.notifyCustomerPaymentConfirmed({
         record: confirmation.record,
         washer: confirmation.washer,
@@ -379,7 +433,7 @@ export async function confirmPaymentAndDispatch(params: {
     console.error('[Orchestrator] Erro ao criar evento no Google Agenda:', err);
   }
 
-  await Promise.allSettled([
+  await settleAndLog(`payment-confirmed:${confirmation.record.ID_OS}`, [
     notificationService.sendWasherConfirmationEmail({
       record: confirmation.record,
       washer: confirmation.washer,
@@ -429,7 +483,7 @@ export async function handleWasherOperationalAction(params: {
   changed: boolean;
   chargeSent?: boolean;
 }> {
-  const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  const existing = await sheetsService.findAgendamentoByOsCode(params.osCode);
   if (!existing) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
   }
@@ -510,7 +564,7 @@ export async function notifyCustomerWasherArrivedAction(params: {
   sent: boolean;
   chargeSent: boolean;
 }> {
-  const existing = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  const existing = await sheetsService.findAgendamentoByOsCode(params.osCode);
   if (!existing) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
   }

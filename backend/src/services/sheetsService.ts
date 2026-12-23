@@ -341,7 +341,20 @@ export interface OsPaymentMeta {
   paymentUrl?: string;
   pixCopiaCola?: string;
   qrCodeBase64?: string;
+  pixExpiresAt?: string;
+  pixAttempt?: number;
   chargeSentAt?: string;
+  preWashReminderSentAt?: string;
+  postpaidReminderSentAt?: string;
+  latePaymentAlertAt?: string;
+}
+
+export interface DailyBriefingWasherState {
+  date: string;
+  status: 'sent' | 'failed';
+  attempts: number;
+  lastError?: string;
+  updatedAt: string;
 }
 
 export interface CreateBookingInput {
@@ -381,6 +394,7 @@ interface LocalDemoDB {
   osPhotos?: OsPhotoRecord[];
   washerExtraCharges?: WasherExtraChargeRecord[];
   lastDailyBriefingDate?: string;
+  dailyBriefingByWasher?: Record<string, DailyBriefingWasherState>;
   settings?: Partial<OperationalSettings>;
   osPaymentMeta?: Record<string, OsPaymentMeta>;
 }
@@ -465,26 +479,34 @@ function rowToAgendamento(row: string[], rowNumber: number): AgendamentoRecord {
   };
 }
 
+function escapeSheetFormula(value: string): string {
+  const str = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 function agendamentoToRow(record: AgendamentoRecord): (string | number)[] {
   return [
     record.ID_OS, // A
     record.Data_Criacao, // B
     record.Data_Servico, // C
     record.Horario, // D
-    record.Cliente_Nome, // E
-    record.Cliente_Whats, // F
-    record.Endereco, // G
-    record.Veiculo, // H
-    record.Placa, // I
-    record.Servico, // J
+    escapeSheetFormula(record.Cliente_Nome), // E
+    escapeSheetFormula(record.Cliente_Whats), // F
+    escapeSheetFormula(record.Endereco), // G
+    escapeSheetFormula(record.Veiculo), // H
+    escapeSheetFormula(record.Placa), // I
+    escapeSheetFormula(record.Servico), // J
     Number(record.Valor_Total.toFixed(2)), // K
     record.Status_Pagamento, // L
     record.Unidade_Moto, // M
     Number(record.Comissao_Lavador.toFixed(2)), // N
     record.Status_OS, // O
     record.MP_Payment_ID, // P
-    record.Cupom_Aplicado, // Q
-    record.Extras_Adicionais, // R
+    escapeSheetFormula(record.Cupom_Aplicado), // Q
+    escapeSheetFormula(record.Extras_Adicionais), // R
   ];
 }
 
@@ -492,8 +514,12 @@ export class SheetsService {
   private sheetsClient: sheets_v4.Sheets | null = null;
   private demoDbPath: string;
   private memoryDemoDb: LocalDemoDB | null = null;
+  private cachedDiskDb: LocalDemoDB | null = null;
+  private cachedDiskPath = '';
   private readonly useDemoStorage: boolean;
   private readonly writeLocks = new Map<string, Promise<unknown>>();
+  private readonly sheetReadCache = new Map<string, { expiresAt: number; data: unknown }>();
+  private readonly SHEET_CACHE_TTL_MS = 10_000;
 
   constructor(options?: { demoMode?: boolean; demoDbPath?: string; initialDemoData?: Partial<LocalDemoDB> }) {
     this.useDemoStorage =
@@ -511,6 +537,7 @@ export class SheetsService {
           osPhotos: [...(options.initialDemoData.osPhotos ?? [])],
           washerExtraCharges: [...(options.initialDemoData.washerExtraCharges ?? [])],
           lastDailyBriefingDate: options.initialDemoData.lastDailyBriefingDate ?? '',
+          dailyBriefingByWasher: { ...(options.initialDemoData.dailyBriefingByWasher ?? {}) },
           settings: {
             ...DEFAULT_OPERATIONAL_SETTINGS,
             ...(options.initialDemoData.settings ?? {}),
@@ -527,6 +554,8 @@ export class SheetsService {
 
   public setDemoDbPath(nextPath: string): void {
     this.demoDbPath = nextPath;
+    this.cachedDiskDb = null;
+    this.cachedDiskPath = '';
   }
 
   public getDemoDbPath(): string {
@@ -535,6 +564,35 @@ export class SheetsService {
 
   public getPhotosRootDir(): string {
     return path.join(path.dirname(this.demoDbPath), 'photos');
+  }
+
+  public getBackupsDir(): string {
+    return path.join(path.dirname(this.demoDbPath), 'backups');
+  }
+
+  private invalidateSheetCache(tabKey?: string): void {
+    if (!tabKey) {
+      this.sheetReadCache.clear();
+      return;
+    }
+    this.sheetReadCache.delete(tabKey);
+  }
+
+  private getCachedSheetRead<T>(tabKey: string): T | null {
+    const entry = this.sheetReadCache.get(tabKey);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.sheetReadCache.delete(tabKey);
+      return null;
+    }
+    return entry.data as T;
+  }
+
+  private setCachedSheetRead(tabKey: string, data: unknown): void {
+    this.sheetReadCache.set(tabKey, {
+      expiresAt: Date.now() + this.SHEET_CACHE_TTL_MS,
+      data,
+    });
   }
 
   /**
@@ -574,35 +632,90 @@ export class SheetsService {
     return this.sheetsClient;
   }
 
+  private hydrateDemoDb(parsed: Partial<LocalDemoDB>): LocalDemoDB {
+    return {
+      agendamentos: parsed.agendamentos || [],
+      bloqueios: parsed.bloqueios || [],
+      cupons: parsed.cupons || DEFAULT_DEMO_DB.cupons,
+      lavadores: parsed.lavadores || DEFAULT_DEMO_DB.lavadores,
+      osPhotos: parsed.osPhotos || [],
+      washerExtraCharges: parsed.washerExtraCharges || [],
+      lastDailyBriefingDate: parsed.lastDailyBriefingDate || '',
+      dailyBriefingByWasher: parsed.dailyBriefingByWasher || {},
+      settings: {
+        ...DEFAULT_OPERATIONAL_SETTINGS,
+        ...(parsed.settings || {}),
+      },
+      osPaymentMeta: parsed.osPaymentMeta || {},
+    };
+  }
+
   private loadDemoDb(): LocalDemoDB {
     if (this.memoryDemoDb) return this.memoryDemoDb;
+    if (this.cachedDiskDb && this.cachedDiskPath === this.demoDbPath) {
+      return this.cachedDiskDb;
+    }
 
-    try {
-      if (fs.existsSync(this.demoDbPath)) {
+    if (fs.existsSync(this.demoDbPath)) {
+      try {
         const raw = fs.readFileSync(this.demoDbPath, 'utf-8');
-        const parsed = JSON.parse(raw) as LocalDemoDB;
-        return {
-          agendamentos: parsed.agendamentos || [],
-          bloqueios: parsed.bloqueios || [],
-          cupons: parsed.cupons || DEFAULT_DEMO_DB.cupons,
-          lavadores: parsed.lavadores || DEFAULT_DEMO_DB.lavadores,
-          osPhotos: parsed.osPhotos || [],
-          washerExtraCharges: parsed.washerExtraCharges || [],
-          lastDailyBriefingDate: parsed.lastDailyBriefingDate || '',
-          settings: {
-            ...DEFAULT_OPERATIONAL_SETTINGS,
-            ...(parsed.settings || {}),
-          },
-          osPaymentMeta: parsed.osPaymentMeta || {},
-        };
+        const parsed = JSON.parse(raw) as Partial<LocalDemoDB>;
+        const hydrated = this.hydrateDemoDb(parsed);
+        this.cachedDiskDb = hydrated;
+        this.cachedDiskPath = this.demoDbPath;
+        return hydrated;
+      } catch (error) {
+        // NUNCA apagar silenciosamente um banco corrompido! Preserva cópia e tenta último backup válido.
+        const corruptCopy = `${this.demoDbPath}.corrupt-${Date.now()}.bak`;
+        try {
+          fs.copyFileSync(this.demoDbPath, corruptCopy);
+          console.error(`[SheetsService] CRÍTICO: demo-db.json inválido! Cópia preservada em ${corruptCopy}`, error);
+        } catch {
+          console.error('[SheetsService] CRÍTICO: demo-db.json inválido:', error);
+        }
+
+        const recovered = this.tryLoadLatestBackupDb();
+        if (recovered) {
+          console.warn('[SheetsService] Banco recuperado automaticamente a partir do último backup diário!');
+          this.saveDemoDb(recovered);
+          return recovered;
+        }
+        throw new Error(
+          `Falha ao ler o banco de dados local (${this.demoDbPath}). Arquivo original preservado em ${corruptCopy}.`
+        );
       }
-    } catch (error) {
-      console.warn('[SheetsService] Falha ao ler demo-db.json, recriando base padrão:', error);
     }
 
     const fresh: LocalDemoDB = JSON.parse(JSON.stringify(DEFAULT_DEMO_DB));
     this.saveDemoDb(fresh);
     return fresh;
+  }
+
+  private tryLoadLatestBackupDb(): LocalDemoDB | null {
+    try {
+      const backupsDir = this.getBackupsDir();
+      if (!fs.existsSync(backupsDir)) return null;
+      const files = fs
+        .readdirSync(backupsDir)
+        .filter((f) => f.startsWith('ecojato-backup-') && f.endsWith('.json'))
+        .sort()
+        .reverse();
+      for (const file of files) {
+        try {
+          const raw = fs.readFileSync(path.join(backupsDir, file), 'utf-8');
+          const parsed = JSON.parse(raw) as { data?: Partial<LocalDemoDB> } & Partial<LocalDemoDB>;
+          const candidate = parsed.data || parsed;
+          if (Array.isArray(candidate.agendamentos)) {
+            return this.hydrateDemoDb(candidate);
+          }
+        } catch {
+          // try older snapshot
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
   }
 
   private saveDemoDb(db: LocalDemoDB): void {
@@ -614,7 +727,64 @@ export class SheetsService {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(this.demoDbPath, JSON.stringify(db, null, 2), 'utf-8');
+    const payload = JSON.stringify(db, null, 2);
+    const tmpPath = `${this.demoDbPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, payload, 'utf-8');
+    fs.renameSync(tmpPath, this.demoDbPath);
+    this.cachedDiskDb = db;
+    this.cachedDiskPath = this.demoDbPath;
+  }
+
+  public getDatabaseBackupPayload(): {
+    exportedAt: string;
+    storageMode: 'local_volume' | 'google_sheets';
+    data: LocalDemoDB;
+  } {
+    const db = this.loadDemoDb();
+    return {
+      exportedAt: getBelemNow().isoDateTime,
+      storageMode: this.useDemoStorage ? 'local_volume' : 'google_sheets',
+      data: JSON.parse(JSON.stringify(db)) as LocalDemoDB,
+    };
+  }
+
+  public createDailyBackupSnapshot(referenceDate: Date = new Date()): {
+    created: boolean;
+    filename: string;
+    totalSnapshots: number;
+  } {
+    const todayIso = getBelemNow(referenceDate).isoDate;
+    const filename = `ecojato-backup-${todayIso}.json`;
+    if (this.memoryDemoDb) {
+      return { created: false, filename, totalSnapshots: 0 };
+    }
+    const backupsDir = this.getBackupsDir();
+    if (!fs.existsSync(backupsDir)) {
+      fs.mkdirSync(backupsDir, { recursive: true });
+    }
+    const targetPath = path.join(backupsDir, filename);
+    const alreadyExists = fs.existsSync(targetPath);
+    const payload = this.getDatabaseBackupPayload();
+    const tmpPath = `${targetPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, targetPath);
+
+    // Mantém os últimos 14 backups diários rotativos
+    const files = fs
+      .readdirSync(backupsDir)
+      .filter((f) => f.startsWith('ecojato-backup-') && f.endsWith('.json'))
+      .sort();
+    while (files.length > 14) {
+      const oldest = files.shift();
+      if (oldest) {
+        try {
+          fs.unlinkSync(path.join(backupsDir, oldest));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { created: !alreadyExists, filename, totalSnapshots: files.length };
   }
 
   // ===========================================================================
@@ -627,6 +797,9 @@ export class SheetsService {
       return db.agendamentos.map((item, idx) => ({ ...item, rowNumber: idx + 2 }));
     }
 
+    const cached = this.getCachedSheetRead<AgendamentoRecord[]>('agendamentos');
+    if (cached) return cached.map((item) => ({ ...item }));
+
     const client = this.getGoogleSheetsClient();
     const res = await client.spreadsheets.values.get({
       spreadsheetId: env.google.sheetId,
@@ -634,9 +807,11 @@ export class SheetsService {
     });
 
     const rows = res.data.values || [];
-    return rows
+    const list = rows
       .map((row, index) => rowToAgendamento(row as string[], index + 2))
       .filter((record) => Boolean(record.ID_OS));
+    this.setCachedSheetRead('agendamentos', list);
+    return list.map((item) => ({ ...item }));
   }
 
   public async listBloqueios(): Promise<BloqueioRecord[]> {
@@ -924,6 +1099,56 @@ export class SheetsService {
     return results;
   }
 
+  /**
+   * Encontra a primeira data com ao menos 1 horário disponível nos próximos N dias em 1 única consulta.
+   */
+  public async findFirstAvailableDate(
+    fromDateInput?: string,
+    maxDays = 14,
+    referenceDate: Date = new Date()
+  ): Promise<{
+    selectedDate: string;
+    availability: SlotAvailabilityResult;
+    checkedDays: number;
+  }> {
+    const nowBelem = getBelemNow(referenceDate);
+    const startIso = fromDateInput ? normalizeDateToISO(fromDateInput, referenceDate) : nowBelem.isoDate;
+    const effectiveStart = startIso < nowBelem.isoDate ? nowBelem.isoDate : startIso;
+    const totalDays = Math.max(1, Math.min(30, maxDays));
+
+    const [bloqueios, agendamentos, activeWashers] = await Promise.all([
+      this.listBloqueios(),
+      this.listAgendamentos(),
+      this.getActiveLavadores(),
+    ]);
+
+    let firstChecked: SlotAvailabilityResult | null = null;
+    for (let i = 0; i < totalDays; i += 1) {
+      const isoDate = addDaysToIsoDate(effectiveStart, i);
+      const avail = this.computeAvailabilityForDate({
+        isoDate,
+        referenceDate,
+        bloqueios,
+        agendamentos,
+        activeWashers,
+      });
+      if (!firstChecked) firstChecked = avail;
+      if (avail.availableSlots.length > 0) {
+        return {
+          selectedDate: isoDate,
+          availability: avail,
+          checkedDays: i + 1,
+        };
+      }
+    }
+
+    return {
+      selectedDate: effectiveStart,
+      availability: firstChecked!,
+      checkedDays: totalDays,
+    };
+  }
+
   // ===========================================================================
   // Cupons
   // ===========================================================================
@@ -1024,7 +1249,7 @@ export class SheetsService {
       if (params.excludeOsId && item.ID_OS === params.excludeOsId) return false;
       if (!item.Data_Servico) return false;
       if (getBillingCycleKeyForDate(item.Data_Servico) !== monthKey) return false;
-      if (item.Unidade_Moto !== params.unidadeMoto) return false;
+      if (item.Unidade_Moto.toUpperCase() !== params.unidadeMoto.toUpperCase()) return false;
       return this.isConfirmedForMonthlyGoal(item);
     }).length;
 
@@ -1316,6 +1541,7 @@ export class SheetsService {
         values: [agendamentoToRow(record)],
       },
     });
+    this.invalidateSheetCache('agendamentos');
   }
 
   public async updateAgendamento(
@@ -1361,6 +1587,7 @@ export class SheetsService {
           values: [agendamentoToRow(updated)],
         },
       });
+      this.invalidateSheetCache('agendamentos');
 
       return updated;
     });
@@ -1368,7 +1595,7 @@ export class SheetsService {
 
   /**
    * Atomically confirms a booking payment (anti-duplicity guard).
-   * Returns { alreadyConfirmed: true } if the payment was already processed.
+   * Returns { alreadyConfirmed: true } if the payment was already processed or OS is inactive.
    */
   public async confirmBookingPayment(params: {
     idOs?: string;
@@ -1376,6 +1603,7 @@ export class SheetsService {
   }): Promise<{
     alreadyConfirmed: boolean;
     wasAlreadyScheduled: boolean;
+    latePaymentOnInactive?: boolean;
     record: AgendamentoRecord;
     commission: CommissionCalculation;
     washer: LavadorRecord;
@@ -1383,7 +1611,7 @@ export class SheetsService {
     const all = await this.listAgendamentos();
     const target = all.find(
       (a) =>
-        (params.idOs && a.ID_OS === params.idOs) ||
+        (params.idOs && a.ID_OS.toUpperCase() === params.idOs.toUpperCase()) ||
         (params.mpPaymentId && a.MP_Payment_ID === String(params.mpPaymentId))
     );
 
@@ -1393,8 +1621,9 @@ export class SheetsService {
       );
     }
 
-    return this.withLock(`confirm:${target.ID_OS}`, async () => {
-      // Re-read inside lock to guarantee idempotency
+    const cycleKey = getBillingCycleKeyForDate(target.Data_Servico || getBelemNow().isoDate);
+    return this.withLock(`confirm-cycle:${target.Unidade_Moto.toUpperCase()}:${cycleKey}`, async () => {
+      // Re-read inside lock to guarantee idempotency & Meta 50 accuracy
       const freshList = await this.listAgendamentos();
       const current = freshList.find((a) => a.ID_OS === target.ID_OS);
       if (!current) {
@@ -1406,19 +1635,32 @@ export class SheetsService {
         throw new Error(`Serviço não reconhecido na OS ${current.ID_OS}: ${current.Servico}`);
       }
 
+      // Exclui extras de campo já pagos via washerExtraCharges (evita comissão duplicada!)
+      const paidFieldExtras = (await this.listWasherExtraCharges({ osCode: current.ID_OS })).filter(
+        (c) => c.statusPagamento === 'pago'
+      );
+      const paidFieldExtraNames = new Set(
+        paidFieldExtras.flatMap((c) => c.extras.map((n) => n.trim().toLowerCase()))
+      );
+
       const extraServices = current.Extras_Adicionais
         ? current.Extras_Adicionais.split(',')
-            .map((name) => resolveExtraService(name.trim()))
+            .map((name) => name.trim())
+            .filter((name) => Boolean(name) && !paidFieldExtraNames.has(name.toLowerCase()))
+            .map((name) => resolveExtraService(name))
             .filter((e): e is ExtraService => Boolean(e))
         : [];
 
       const washers = await this.listLavadores();
       const washer =
-        washers.find((w) => w.ID_Moto === current.Unidade_Moto) || washers[0];
+        washers.find((w) => w.ID_Moto.toUpperCase() === current.Unidade_Moto.toUpperCase()) ||
+        washers[0];
 
       const payLower = current.Status_Pagamento.toLowerCase();
       const osLower = current.Status_OS.toLowerCase();
       const alreadyConfirmed = payLower === 'pago' || payLower === 'approved';
+      const isInactive =
+        INACTIVE_BOOKING_STATUSES.has(osLower) || INACTIVE_BOOKING_STATUSES.has(payLower);
       const wasAlreadyScheduled = osLower !== 'aguardando_pagamento';
 
       const commission = await this.calculateCommissionForWash({
@@ -1433,6 +1675,24 @@ export class SheetsService {
         return {
           alreadyConfirmed: true,
           wasAlreadyScheduled,
+          record: current,
+          commission,
+          washer,
+        };
+      }
+
+      // NUNCA ressuscitar OS cancelada/expirada em caso de Pix pago tardiamente (evita overbooking!)
+      if (isInactive) {
+        await this.setOsPaymentMeta(current.ID_OS, {
+          latePaymentAlertAt: getBelemNow().isoDateTime,
+        });
+        console.error(
+          `[SheetsService] ALERTA: Pagamento Pix (${params.mpPaymentId || '-'}) recebido para OS inativa ${current.ID_OS} (Status_OS=${current.Status_OS}). Requer estorno ou reagendamento manual.`
+        );
+        return {
+          alreadyConfirmed: true,
+          wasAlreadyScheduled: false,
+          latePaymentOnInactive: true,
           record: current,
           commission,
           washer,
@@ -1460,6 +1720,13 @@ export class SheetsService {
         washer,
       };
     });
+  }
+
+  public async findAgendamentoByOsCode(osCode: string): Promise<AgendamentoRecord | null> {
+    const query = String(osCode || '').trim().toUpperCase();
+    if (!query) return null;
+    const all = await this.listAgendamentos();
+    return all.find((a) => a.ID_OS.toUpperCase() === query) || null;
   }
 
   public async findAgendamentoByOsOrPhone(
@@ -1548,9 +1815,13 @@ export class SheetsService {
   // ===========================================================================
 
   private sanitizePathSegment(value: string): string {
-    return String(value || '')
+    const cleaned = String(value || '')
       .trim()
       .replace(/[^A-Za-z0-9._-]/g, '');
+    if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.includes('..')) {
+      return '';
+    }
+    return cleaned;
   }
 
   public async listOsPhotos(osCode?: string): Promise<OsPhotoRecord[]> {
@@ -1599,6 +1870,16 @@ export class SheetsService {
     const filename = `${stage}-${Date.now()}-${photoId}.${ext}`;
 
     return this.withLock(`photos:${safeOs}`, async () => {
+      const dbExisting = this.loadDemoDb();
+      const existingStageCount = (dbExisting.osPhotos || []).filter(
+        (p) => p.osCode.toUpperCase() === safeOs && p.stage === stage
+      ).length;
+      if (existingStageCount >= 8) {
+        throw new Error(
+          `Limite máximo de 8 fotos na etapa "${stage === 'before' ? 'antes' : 'depois'}" atingido para a OS ${safeOs}.`
+        );
+      }
+
       const osDir = path.join(this.getPhotosRootDir(), safeOs);
       if (!fs.existsSync(osDir)) {
         fs.mkdirSync(osDir, { recursive: true });
@@ -1957,8 +2238,24 @@ export class SheetsService {
     return !hasPriorActiveOrPaid;
   }
 
+  public async getPaidFieldExtrasTotal(osCode: string): Promise<number> {
+    const charges = await this.listWasherExtraCharges({ osCode });
+    const paid = charges.filter((c) => c.statusPagamento === 'pago');
+    return Math.round(paid.reduce((sum, c) => sum + (c.valorTotal || 0), 0) * 100) / 100;
+  }
+
+  /**
+   * Valor restante a cobrar no Pix da OS base, descontando extras de campo que já foram pagos separadamente.
+   * Impede cobrança dupla quando o lavador vende um extra em campo antes do cliente pagar a OS pós-paga/no local.
+   */
+  public async getRemainingOsChargeAmount(record: AgendamentoRecord): Promise<number> {
+    const paidExtras = await this.getPaidFieldExtrasTotal(record.ID_OS);
+    const remaining = Math.round(((record.Valor_Total || 0) - paidExtras) * 100) / 100;
+    return Math.max(1, remaining);
+  }
+
   // ===========================================================================
-  // Controle Idempotente do Resumo Diário (07:50 Belém)
+  // Controle Idempotente do Resumo Diário (07:50 Belém) — por Lavador
   // ===========================================================================
 
   public async getLastDailyBriefingDate(): Promise<string> {
@@ -1970,6 +2267,45 @@ export class SheetsService {
       const db = this.loadDemoDb();
       db.lastDailyBriefingDate = isoDate;
       this.saveDemoDb(db);
+    });
+  }
+
+  public async getDailyBriefingWasherState(
+    idMoto: string,
+    isoDate: string
+  ): Promise<DailyBriefingWasherState | null> {
+    const db = this.loadDemoDb();
+    const key = `${idMoto.trim().toUpperCase()}:${isoDate}`;
+    return db.dailyBriefingByWasher?.[key] || null;
+  }
+
+  public async recordDailyBriefingWasherAttempt(params: {
+    idMoto: string;
+    isoDate: string;
+    status: 'sent' | 'failed';
+    error?: string;
+  }): Promise<DailyBriefingWasherState> {
+    return this.withLock('scheduler:daily-briefing', async () => {
+      const db = this.loadDemoDb();
+      const map = { ...(db.dailyBriefingByWasher || {}) };
+      const key = `${params.idMoto.trim().toUpperCase()}:${params.isoDate}`;
+      const prev = map[key];
+      const next: DailyBriefingWasherState = {
+        date: params.isoDate,
+        status: params.status,
+        attempts: (prev?.attempts || 0) + 1,
+        lastError: params.error,
+        updatedAt: getBelemNow().isoDateTime,
+      };
+      map[key] = next;
+      // Limpa chaves com mais de 7 dias para evitar crescimento infinito
+      const keys = Object.keys(map);
+      if (keys.length > 100) {
+        keys.sort().slice(0, keys.length - 60).forEach((k) => delete map[k]);
+      }
+      db.dailyBriefingByWasher = map;
+      this.saveDemoDb(db);
+      return next;
     });
   }
 
@@ -2491,37 +2827,45 @@ export class SheetsService {
       finalSlot !== existing.Horario ||
       nextMoto !== existing.Unidade_Moto;
 
-    if (
-      slotOrMotoChanged &&
-      !INACTIVE_BOOKING_STATUSES.has(nextStatusOs) &&
-      !INACTIVE_BOOKING_STATUSES.has(nextStatusPay)
-    ) {
-      const conflict = existingList.find(
-        (a) =>
-          a.ID_OS !== idOs &&
-          a.Data_Servico === nextDate &&
-          a.Horario === finalSlot &&
-          a.Unidade_Moto === nextMoto &&
-          !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
-          !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
-      );
-      if (conflict) {
-        throw new Error(
-          `A unidade ${nextMoto} já está ocupada em ${nextDate} às ${finalSlot} (OS ${conflict.ID_OS}).`
+    const executeReschedule = async (): Promise<AgendamentoRecord> => {
+      const freshList = await this.listAgendamentos();
+      if (
+        slotOrMotoChanged &&
+        !INACTIVE_BOOKING_STATUSES.has(nextStatusOs) &&
+        !INACTIVE_BOOKING_STATUSES.has(nextStatusPay)
+      ) {
+        const conflict = freshList.find(
+          (a) =>
+            a.ID_OS !== idOs &&
+            a.Data_Servico === nextDate &&
+            a.Horario === finalSlot &&
+            a.Unidade_Moto.toUpperCase() === nextMoto.toUpperCase() &&
+            !INACTIVE_BOOKING_STATUSES.has(a.Status_OS.toLowerCase()) &&
+            !INACTIVE_BOOKING_STATUSES.has(a.Status_Pagamento.toLowerCase())
         );
+        if (conflict) {
+          throw new Error(
+            `A unidade ${nextMoto} já está ocupada em ${nextDate} às ${finalSlot} (OS ${conflict.ID_OS}).`
+          );
+        }
       }
+
+      if (updates.data) patch.Data_Servico = nextDate;
+      if (updates.horario) patch.Horario = finalSlot;
+      if (updates.unidadeMoto) patch.Unidade_Moto = nextMoto;
+      if (updates.endereco !== undefined) patch.Endereco = updates.endereco.trim();
+      if (updates.veiculo !== undefined) patch.Veiculo = updates.veiculo.trim();
+      if (updates.placa !== undefined) patch.Placa = updates.placa.trim().toUpperCase();
+      if (updates.statusOs !== undefined) patch.Status_OS = nextStatusOs;
+      if (updates.statusPagamento !== undefined) patch.Status_Pagamento = nextStatusPay;
+
+      return this.updateAgendamento(idOs, patch);
+    };
+
+    if (slotOrMotoChanged) {
+      return this.withLock(`slot:${nextDate}:${finalSlot}`, executeReschedule);
     }
-
-    if (updates.data) patch.Data_Servico = nextDate;
-    if (updates.horario) patch.Horario = finalSlot;
-    if (updates.unidadeMoto) patch.Unidade_Moto = nextMoto;
-    if (updates.endereco !== undefined) patch.Endereco = updates.endereco.trim();
-    if (updates.veiculo !== undefined) patch.Veiculo = updates.veiculo.trim();
-    if (updates.placa !== undefined) patch.Placa = updates.placa.trim().toUpperCase();
-    if (updates.statusOs !== undefined) patch.Status_OS = nextStatusOs;
-    if (updates.statusPagamento !== undefined) patch.Status_Pagamento = nextStatusPay;
-
-    return this.updateAgendamento(idOs, patch);
+    return executeReschedule();
   }
 
   public async cancelAgendamento(idOs: string): Promise<AgendamentoRecord> {
@@ -2531,8 +2875,11 @@ export class SheetsService {
       throw new Error(`OS ${idOs} não encontrada.`);
     }
 
+    const payLower = existing.Status_Pagamento.toLowerCase();
     const nextPaymentStatus =
-      existing.Status_Pagamento.toLowerCase() === 'aguardando_pagamento'
+      payLower === 'aguardando_pagamento' ||
+      payLower === 'pendente_no_local' ||
+      payLower === 'pos_pago_pendente'
         ? 'cancelado'
         : existing.Status_Pagamento;
 

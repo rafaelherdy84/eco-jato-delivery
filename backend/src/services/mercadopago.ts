@@ -8,6 +8,8 @@ export interface CreatePixParams {
   description: string;
   payerName: string;
   payerEmail?: string;
+  attempt?: number;
+  forceNew?: boolean;
 }
 
 export interface PixPaymentResult {
@@ -27,6 +29,14 @@ export interface MercadoPagoPaymentInfo {
   transactionAmount: number;
   pixCopiaCola?: string;
   qrCodeBase64?: string;
+  dateOfExpiration?: string;
+}
+
+export function isPixExpired(expiresAt?: string | null, bufferMs = 90_000): boolean {
+  if (!expiresAt) return true;
+  const ts = Date.parse(expiresAt);
+  if (!Number.isFinite(ts)) return true;
+  return Date.now() + bufferMs >= ts;
 }
 
 function crc16Ccitt(payload: string): string {
@@ -84,16 +94,31 @@ export class MercadoPagoService {
   }
 
   public getCachedPix(osCode: string): PixPaymentResult | undefined {
-    return this.pixCacheByOs.get(osCode);
+    const cached = this.pixCacheByOs.get(osCode);
+    if (!cached) return undefined;
+    if (isPixExpired(cached.expiresAt)) {
+      this.pixCacheByOs.delete(osCode);
+      return undefined;
+    }
+    return cached;
+  }
+
+  public invalidateCachedPix(osCode: string): void {
+    this.pixCacheByOs.delete(osCode);
   }
 
   public async createPixPayment(params: CreatePixParams): Promise<PixPaymentResult> {
-    const cached = this.pixCacheByOs.get(params.osCode);
-    if (cached) return cached;
+    if (!params.forceNew) {
+      const cached = this.getCachedPix(params.osCode);
+      if (cached && Math.abs(Number(cached.status === 'pending' ? 0 : 1)) === 0) {
+        return cached;
+      }
+    }
 
     const amount = Math.round(params.amount * 100) / 100;
     const expiresDate = new Date(Date.now() + 30 * 60 * 1000);
     const expiresAt = expiresDate.toISOString();
+    const attempt = Math.max(1, Math.floor(params.attempt || 1));
 
     if (this.isDemo()) {
       const mpPaymentId = `DEMO-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -122,6 +147,7 @@ export class MercadoPagoService {
         transactionAmount: amount,
         pixCopiaCola,
         qrCodeBase64,
+        dateOfExpiration: expiresAt,
       });
 
       return result;
@@ -148,12 +174,15 @@ export class MercadoPagoService {
       payload.notification_url = `${env.baseUrl}/api/webhooks/mercadopago`;
     }
 
+    const idempotencyKey =
+      attempt > 1 ? `ecojato-${params.osCode}-v${attempt}` : `ecojato-${params.osCode}`;
+
     const response = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${env.mercadoPago.accessToken}`,
         'Content-Type': 'application/json',
-        'X-Idempotency-Key': `ecojato-${params.osCode}`,
+        'X-Idempotency-Key': idempotencyKey,
       },
       body: JSON.stringify(payload),
     });
@@ -216,6 +245,7 @@ export class MercadoPagoService {
       transactionAmount: Number(data.transaction_amount || 0),
       pixCopiaCola: txData.qr_code ? String(txData.qr_code) : undefined,
       qrCodeBase64: txData.qr_code_base64 ? String(txData.qr_code_base64) : undefined,
+      dateOfExpiration: data.date_of_expiration ? String(data.date_of_expiration) : undefined,
     };
   }
 
@@ -228,6 +258,7 @@ export class MercadoPagoService {
 
   /**
    * Validates Mercado Pago webhook HMAC-SHA256 x-signature header when MP_WEBHOOK_SECRET is configured.
+   * Follows MP v2 manifest rules: lowercase alphanumeric data.id and omit empty parts.
    */
   public verifyWebhookSignature(params: {
     xSignature?: string;
@@ -239,8 +270,9 @@ export class MercadoPagoService {
 
     const parts = Object.fromEntries(
       params.xSignature.split(',').map((entry) => {
-        const [k, v] = entry.trim().split('=');
-        return [k, v];
+        const idx = entry.indexOf('=');
+        if (idx === -1) return [entry.trim(), ''];
+        return [entry.slice(0, idx).trim(), entry.slice(idx + 1).trim()];
       })
     );
 
@@ -248,7 +280,16 @@ export class MercadoPagoService {
     const v1 = parts.v1;
     if (!ts || !v1) return false;
 
-    const manifest = `id:${params.dataId};request-id:${params.xRequestId || ''};ts:${ts};`;
+    const normalizedId = /^[a-z0-9]+$/i.test(params.dataId)
+      ? params.dataId.toLowerCase()
+      : params.dataId;
+
+    const manifestSegments: string[] = [];
+    if (normalizedId) manifestSegments.push(`id:${normalizedId};`);
+    if (params.xRequestId) manifestSegments.push(`request-id:${params.xRequestId};`);
+    manifestSegments.push(`ts:${ts};`);
+    const manifest = manifestSegments.join('');
+
     const computed = crypto
       .createHmac('sha256', env.mercadoPago.webhookSecret)
       .update(manifest)

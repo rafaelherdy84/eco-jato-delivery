@@ -252,10 +252,22 @@
           $('os-total-value').textContent = formatBRL(b.valorTotal);
 
           const statusBox = $('os-status-box');
-          const paid = b.statusPagamento === 'pago' || b.statusPagamento === 'approved';
+          const payLower = String(b.statusPagamento || '').toLowerCase();
+          const osLower = String(b.statusOs || '').toLowerCase();
+          const paid = payLower === 'pago' || payLower === 'approved';
+          const inactive =
+            osLower === 'cancelado' || osLower === 'expirado' || payLower === 'cancelado' || payLower === 'expirado';
           if (paid) {
             statusBox.className = 'status-box paid';
             statusBox.textContent = '✅ Pagamento confirmado! Obrigado por escolher a Eco Jato Delivery.';
+            $('os-pix-section').classList.add('hidden');
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+          } else if (inactive) {
+            statusBox.className = 'status-box error';
+            statusBox.textContent = 'Este agendamento foi cancelado ou expirou. Faça um novo agendamento no site.';
             $('os-pix-section').classList.add('hidden');
             if (pollTimer) {
               clearInterval(pollTimer);
@@ -280,16 +292,33 @@
           const statusBox = $('os-status-box');
           statusBox.className = 'status-box error';
           statusBox.textContent = err.message || 'Erro ao carregar pagamento.';
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        }
+      }
+
+      async function copyTextSafely(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          const area = $('os-pix-code');
+          area.focus();
+          area.select();
+          area.setSelectionRange(0, text.length);
+          return document.execCommand('copy');
         }
       }
 
       $('os-copy-btn').addEventListener('click', async () => {
         const code = $('os-pix-code').value;
         if (!code) return;
-        await navigator.clipboard.writeText(code);
-        $('os-copy-btn').textContent = '✅ Código Pix Copiado!';
+        await copyTextSafely(code);
+        $('os-copy-btn').textContent = 'Código Pix copiado!';
         setTimeout(() => {
-          $('os-copy-btn').textContent = '📋 Copiar Código Pix Copia e Cola';
+          $('os-copy-btn').textContent = 'Copiar Código Pix Copia e Cola';
         }, 2600);
       });
 
@@ -301,7 +330,9 @@
       });
 
       loadBooking();
-      pollTimer = setInterval(loadBooking, 4000);
+      pollTimer = setInterval(() => {
+        if (!document.hidden) loadBooking();
+      }, 4000);
     })();
   </script>
 </body>

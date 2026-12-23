@@ -257,6 +257,14 @@
                 <option value="concluido">🏁 Concluído</option>
                 <option value="cancelado">❌ Cancelado</option>
               </select>
+              <select id="filter-payment" title="Filtrar por situação do pagamento">
+                <option value="todos">Todos pagamentos</option>
+                <option value="pendente_geral">💳 A receber (todos)</option>
+                <option value="pos_pago_pendente">✨ Pós-pago pendente</option>
+                <option value="pendente_no_local">📍 Pix antes do serviço</option>
+                <option value="aguardando_pagamento">⏳ Aguardando Pix</option>
+                <option value="pago">✅ Pago</option>
+              </select>
               <select id="filter-washer">
                 <option value="TODOS">Todos os lavadores</option>
               </select>
@@ -467,6 +475,9 @@
                 <h3>Status das Integrações</h3>
                 <small>Diagnóstico em tempo real das chaves e serviços conectados</small>
               </div>
+              <button id="download-backup-btn" class="btn btn-outline btn-sm" title="Baixa uma cópia JSON completa dos dados do sistema">
+                💾 Baixar Backup JSON
+              </button>
             </div>
             <div id="integrations-grid" class="integrations-grid"></div>
           </div>
@@ -556,6 +567,14 @@
             <label>Cupom (opcional)</label>
             <input type="text" name="cupom" placeholder="Ex: ECO10" />
           </div>
+        </div>
+        <div class="field">
+          <label for="mb-payment-mode">Modalidade de Pagamento</label>
+          <select name="paymentMode" id="mb-payment-mode">
+            <option value="antes_servico">💳 Pix oficial antes de iniciar o serviço</option>
+            <option value="apos_lavagem">✨ Pós-pago (Pix oficial após concluir)</option>
+            <option value="antecipado">⚡ Pix antecipado (gera QR na hora)</option>
+          </select>
         </div>
         <label class="check-box-row">
           <input type="checkbox" name="markAsPaid" id="mb-mark-paid" />

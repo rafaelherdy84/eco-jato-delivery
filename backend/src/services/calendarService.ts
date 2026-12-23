@@ -101,6 +101,9 @@ export class CalendarService {
         isDemo: true,
       };
       this.createdEventsLog.push(demoEvent);
+      if (this.createdEventsLog.length > 300) {
+        this.createdEventsLog.splice(0, this.createdEventsLog.length - 300);
+      }
       console.log(`[CalendarService][DEMO] Evento criado: ${summary} (${start})`);
       return demoEvent;
     }
@@ -142,6 +145,9 @@ export class CalendarService {
     };
 
     this.createdEventsLog.push(created);
+    if (this.createdEventsLog.length > 300) {
+      this.createdEventsLog.splice(0, this.createdEventsLog.length - 300);
+    }
     return created;
   }
 }

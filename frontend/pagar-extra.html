@@ -289,6 +289,14 @@
               clearInterval(pollTimer);
               pollTimer = null;
             }
+          } else if (ex.statusPagamento === 'cancelado') {
+            statusBox.className = 'status-box error';
+            statusBox.textContent = 'Esta cobrança foi cancelada.';
+            $('ex-pix-section').classList.add('hidden');
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
           } else {
             statusBox.className = 'status-box pending';
             statusBox.textContent = '⏳ Aguardando pagamento via Pix...';
@@ -305,16 +313,33 @@
           const statusBox = $('extra-status-box');
           statusBox.className = 'status-box error';
           statusBox.textContent = err.message || 'Erro ao carregar link de pagamento.';
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        }
+      }
+
+      async function copyTextSafely(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          const area = $('ex-pix-code');
+          area.focus();
+          area.select();
+          area.setSelectionRange(0, text.length);
+          return document.execCommand('copy');
         }
       }
 
       $('ex-copy-btn').addEventListener('click', async () => {
         const code = $('ex-pix-code').value;
         if (!code) return;
-        await navigator.clipboard.writeText(code);
-        $('ex-copy-btn').textContent = '✅ Código Pix Copiado!';
+        await copyTextSafely(code);
+        $('ex-copy-btn').textContent = 'Código Pix copiado!';
         setTimeout(() => {
-          $('ex-copy-btn').textContent = '📋 Copiar Código Pix Copia e Cola';
+          $('ex-copy-btn').textContent = 'Copiar Código Pix Copia e Cola';
         }, 2600);
       });
 
@@ -326,7 +351,9 @@
       });
 
       loadExtra();
-      pollTimer = setInterval(loadExtra, 4000);
+      pollTimer = setInterval(() => {
+        if (!document.hidden) loadExtra();
+      }, 4000);
     })();
   </script>
 </body>

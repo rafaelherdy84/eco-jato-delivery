@@ -92,6 +92,27 @@
     return `${d}/${m}/${y}`;
   }
 
+  function formatDateTimeBR(raw) {
+    if (!raw) return '';
+    const str = String(raw).trim();
+    const dt = new Date(str);
+    if (!Number.isNaN(dt.getTime())) {
+      try {
+        return dt.toLocaleString('pt-BR', {
+          timeZone: 'America/Belem',
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+      } catch {
+        return dt.toLocaleString('pt-BR');
+      }
+    }
+    return str;
+  }
+
   function addDaysISO(iso, days) {
     const dt = new Date(`${iso}T12:00:00Z`);
     dt.setUTCDate(dt.getUTCDate() + days);
@@ -650,11 +671,28 @@
   function getFilteredBookings() {
     const search = $('filter-search').value.trim().toLowerCase();
     const status = $('filter-status').value;
+    const payment = $('filter-payment')?.value || 'todos';
     const washer = $('filter-washer').value;
     const date = $('filter-date').value;
 
     return state.bookings.filter((b) => {
       if (status !== 'todos' && b.Status_OS !== status) return false;
+      if (payment !== 'todos') {
+        const payLower = String(b.Status_Pagamento || '').toLowerCase();
+        const osLower = String(b.Status_OS || '').toLowerCase();
+        const isInactive = osLower === 'cancelado' || osLower === 'expirado';
+        if (payment === 'pendente_geral') {
+          const isUnpaid =
+            payLower === 'aguardando_pagamento' ||
+            payLower === 'pendente_no_local' ||
+            payLower === 'pos_pago_pendente';
+          if (!isUnpaid || isInactive) return false;
+        } else if (payment === 'pago') {
+          if (payLower !== 'pago' && payLower !== 'approved') return false;
+        } else if (payLower !== payment) {
+          return false;
+        }
+      }
       if (washer !== 'TODOS' && b.Unidade_Moto !== washer) return false;
       if (date && b.Data_Servico !== date) return false;
       if (search) {
@@ -767,7 +805,7 @@
               <div class="cell-sub">${escapeHtml(PAYMENT_STATUS_LABELS[payLower] || b.Status_Pagamento)}</div>
             </td>
             <td>
-              <span class="status-badge st-${escapeHtml(b.Status_OS)}">${stLabel}</span>
+              <span class="status-badge st-${escapeHtml(b.Status_OS)}">${escapeHtml(stLabel)}</span>
             </td>
             <td>
               <div class="cell-actions">${actionBtns.join('')}</div>
@@ -912,7 +950,14 @@
       'Valor_Total', 'Status_Pagamento', 'Unidade_Moto', 'Comissao_Lavador', 'Status_OS',
     ];
 
-    const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csvEscape = (v) => {
+      let str = String(v ?? '');
+      // Neutraliza CSV / Excel formula injection (=, +, -, @, tab, CR)
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
+    };
     const rows = [
       headers.join(';'),
       ...list.map((b) => headers.map((h) => csvEscape(b[h])).join(';')),
@@ -1154,6 +1199,10 @@
           statusLabel: '0/50 — Salário Fixo',
         };
 
+        const phoneDigits = String(w.Telefone || '').replace(/\D/g, '');
+        const hasInvalidPlaceholderPhone =
+          phoneDigits.length < 10 || /99999000\d$/.test(phoneDigits);
+
         return `
           <div class="washer-card">
             <div class="washer-card-top">
@@ -1172,6 +1221,11 @@
             <div class="washer-details">
               <div>📱 ${escapeHtml(w.Telefone || 'Sem telefone')}</div>
               <div>✉️ ${escapeHtml(w.Email || 'Sem e-mail')}</div>
+              ${
+                hasInvalidPlaceholderPhone && w.Status === 'ativo'
+                  ? `<div style="margin-top:6px;padding:6px 8px;border-radius:8px;background:#fef3c7;color:#92400e;font-size:12px;font-weight:600;">⚠️ Número de WhatsApp de teste/incompleto — cadastre o telefone real para receber alertas e o resumo das 07:50.</div>`
+                  : ''
+              }
             </div>
 
             <div>
@@ -1367,7 +1421,7 @@
             <div class="log-entry">
               <div style="display:flex; justify-content:space-between; gap:8px;">
                 <strong>${n.channel === 'email' ? '✉️ E-mail' : '💬 WhatsApp'} → ${escapeHtml(n.to)}</strong>
-                <span class="cell-sub">${escapeHtml(n.timestamp || '')}</span>
+                <span class="cell-sub">${escapeHtml(formatDateTimeBR(n.sentAt || n.timestamp || ''))}</span>
               </div>
               ${n.subject ? `<div class="cell-sub"><strong>${escapeHtml(n.subject)}</strong></div>` : ''}
               <pre>${escapeHtml(n.body)}</pre>
@@ -1473,18 +1527,53 @@
     );
 
     // Bookings filters & actions
-    ['filter-search', 'filter-status', 'filter-washer', 'filter-date'].forEach((id) => {
-      $(id).addEventListener('input', renderBookingsTable);
-      $(id).addEventListener('change', renderBookingsTable);
+    ['filter-search', 'filter-status', 'filter-payment', 'filter-washer', 'filter-date'].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('input', renderBookingsTable);
+      el.addEventListener('change', renderBookingsTable);
     });
     $('clear-filters-btn').addEventListener('click', () => {
       $('filter-search').value = '';
       $('filter-status').value = 'todos';
+      if ($('filter-payment')) $('filter-payment').value = 'todos';
       $('filter-washer').value = 'TODOS';
       $('filter-date').value = '';
       renderBookingsTable();
     });
     $('export-csv-btn').addEventListener('click', exportBookingsCSV);
+
+    const backupBtn = $('download-backup-btn');
+    if (backupBtn) {
+      backupBtn.addEventListener('click', async () => {
+        backupBtn.disabled = true;
+        try {
+          const res = await fetch(`${API_BASE}/api/admin/backup`, {
+            headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+          });
+          if (res.status === 401) {
+            logout(false);
+            throw new Error('Sessão expirada. Faça login novamente.');
+          }
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || `Erro HTTP ${res.status}`);
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `ecojato-backup-${state.todayIso || new Date().toISOString().slice(0, 10)}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+          showToast('💾 Backup JSON baixado com sucesso!');
+        } catch (err) {
+          showToast(err.message || 'Erro ao baixar backup.', 'error');
+        } finally {
+          backupBtn.disabled = false;
+        }
+      });
+    }
 
     $('bookings-tbody').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-booking-action]');
@@ -1518,6 +1607,7 @@
         horario: String(fd.get('horario') || ''),
         cupom: String(fd.get('cupom') || '').trim() || undefined,
         unidadeMoto: String(fd.get('unidadeMoto') || '').trim() || undefined,
+        paymentMode: String(fd.get('paymentMode') || 'antes_servico'),
         markAsPaid: $('mb-mark-paid').checked,
       };
       try {
@@ -1526,11 +1616,13 @@
           body: JSON.stringify(payload),
         });
         closeModal('modal-new-booking');
-        showToast(
-          res.confirmedImmediately
-            ? `OS ${res.osCode} criada e confirmada!`
-            : `OS ${res.osCode} criada (aguardando Pix)!`
-        );
+        const modeToast =
+          payload.paymentMode === 'apos_lavagem'
+            ? `OS ${res.osCode} criada (pós-pago — Pix após concluir)!`
+            : payload.paymentMode === 'antes_servico'
+              ? `OS ${res.osCode} criada (Pix antes de iniciar o serviço)!`
+              : `OS ${res.osCode} criada (aguardando Pix)!`;
+        showToast(res.confirmedImmediately ? `OS ${res.osCode} criada e confirmada!` : modeToast);
         await loadAllData();
       } catch (err) {
         $('mb-error').textContent = err.message || 'Erro ao criar agendamento.';

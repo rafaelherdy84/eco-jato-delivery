@@ -34,7 +34,52 @@ import {
   notifyCustomerWasherArrivedAction,
 } from '../services/bookingOrchestrator.js';
 
+import { createRateLimiter } from '../utils/rateLimiter.js';
+
 const MAX_PHOTO_BYTES = 4 * 1024 * 1024; // 4 MB decoded
+
+const washerOtpRequestLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 8,
+  keyPrefix: 'washer-otp-req',
+  message: 'Muitas solicitações de código. Aguarde alguns minutos antes de tentar novamente.',
+});
+
+const washerOtpVerifyLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'washer-otp-verify',
+  message: 'Muitas tentativas de verificação. Aguarde alguns minutos.',
+});
+
+function hasValidImageMagicBytes(buffer: Buffer, mimeType: string): boolean {
+  if (buffer.length < 12) return false;
+  // JPEG: FF D8 FF
+  if (mimeType === 'image/jpeg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (mimeType === 'image/png') {
+    return (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47 &&
+      buffer[4] === 0x0d &&
+      buffer[5] === 0x0a &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0x0a
+    );
+  }
+  // WebP: RIFF .... WEBP
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
 
 const uploadPhotoSchema = z.object({
   stage: z.enum(['before', 'after']),
@@ -87,6 +132,9 @@ function decodeImageDataUrl(dataUrl: string): { buffer: Buffer; mimeType: string
   if (buffer.length > MAX_PHOTO_BYTES) {
     throw new Error('Imagem muito grande (máximo 4 MB). Tente novamente com resolução menor.');
   }
+  if (!hasValidImageMagicBytes(buffer, mimeType)) {
+    throw new Error('Conteúdo do arquivo não corresponde a uma imagem válida (JPG, PNG ou WebP).');
+  }
   return { buffer, mimeType };
 }
 
@@ -97,7 +145,7 @@ export function createWasherRouter(): Router {
   // Autenticação do Lavador (Código WhatsApp 4 dígitos + Link Mágico)
   // ===========================================================================
 
-  router.post('/auth/request-code', async (req: Request, res: Response) => {
+  router.post('/auth/request-code', washerOtpRequestLimiter, async (req: Request, res: Response) => {
     try {
       const phone = String(req.body?.phone || '').trim();
       if (phone.replace(/\D/g, '').length < 8) {
@@ -146,7 +194,7 @@ export function createWasherRouter(): Router {
     }
   });
 
-  router.post('/auth/verify-code', async (req: Request, res: Response) => {
+  router.post('/auth/verify-code', washerOtpVerifyLimiter, async (req: Request, res: Response) => {
     try {
       const phone = String(req.body?.phone || '').trim();
       const code = String(req.body?.code || '').trim();
@@ -213,8 +261,27 @@ export function createWasherRouter(): Router {
     }
   });
 
-  // Todas as rotas abaixo exigem sessão válida do lavador (7 dias)
+  // Todas as rotas abaixo exigem sessão válida de lavador ATIVO (revogação imediata se desativado no /admin)
   router.use(requireWasherAuth);
+  router.use(async (req: Request, res: Response, next) => {
+    try {
+      const session = getWasherSession(req);
+      const washers = await sheetsService.listLavadores();
+      const active = washers.find(
+        (w) => w.ID_Moto.toUpperCase() === session.idMoto.toUpperCase() && w.Status === 'ativo'
+      );
+      if (!active) {
+        res.status(403).json({
+          error: 'Seu acesso de lavador foi desativado pela gestão. Entre em contato com a Eco Jato.',
+          code: 'WASHER_INACTIVE',
+        });
+        return;
+      }
+      next();
+    } catch {
+      res.status(500).json({ error: 'Erro ao validar status do lavador.' });
+    }
+  });
 
   // ===========================================================================
   // Perfil, Catálogo de Extras em Campo & Agenda do Lavador
@@ -271,13 +338,11 @@ export function createWasherRouter(): Router {
           .map((e) => sanitizeExtraForWasher(e));
         const payMeta = await sheetsService.getOsPaymentMeta(b.ID_OS);
         const paymentMode = sheetsService.inferPaymentMode(b, payMeta);
-        const isPaid = b.Status_Pagamento.toLowerCase() === 'pago' || b.Status_Pagamento.toLowerCase() === 'approved';
 
         return {
           ...sanitizeBookingForWasher(b),
           paymentMode,
           chargeSentAt: payMeta?.chargeSentAt || null,
-          qrCodeBase64: !isPaid && payMeta?.qrCodeBase64 ? payMeta.qrCodeBase64 : null,
           photos,
           beforePhotosCount: beforePhotos.length,
           afterPhotosCount: afterPhotos.length,
@@ -416,7 +481,7 @@ export function createWasherRouter(): Router {
         return;
       }
 
-      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      const existing = await sheetsService.findAgendamentoByOsCode(osCode);
       if (!existing) {
         res.status(404).json({ error: `OS ${osCode} não encontrada.` });
         return;
@@ -467,7 +532,7 @@ export function createWasherRouter(): Router {
         return;
       }
 
-      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      const existing = await sheetsService.findAgendamentoByOsCode(osCode);
       if (!existing) {
         res.status(404).json({ error: `OS ${osCode} não encontrada.` });
         return;
@@ -507,7 +572,7 @@ export function createWasherRouter(): Router {
       const osCode = String(req.params.osCode || '').trim().toUpperCase();
       const photoId = String(req.params.photoId || '').trim();
 
-      const existing = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      const existing = await sheetsService.findAgendamentoByOsCode(osCode);
       if (!existing) {
         res.status(404).json({ error: `OS ${osCode} não encontrada.` });
         return;
@@ -582,7 +647,7 @@ export function createWasherRouter(): Router {
         res.status(403).json({ error: 'Esta cobrança pertence a outra unidade.' });
         return;
       }
-      const record = await sheetsService.findAgendamentoByOsOrPhone(extraCharge.osCode);
+      const record = await sheetsService.findAgendamentoByOsCode(extraCharge.osCode);
       if (!record) {
         res.status(404).json({ error: 'OS vinculada não encontrada.' });
         return;

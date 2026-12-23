@@ -48,22 +48,28 @@ async function resolveActiveOsForWasher(
   idMoto: string,
   text: string,
   preferStatuses: string[],
-  todayIso: string
+  todayIso: string,
+  allowUpcomingFallback = false
 ): Promise<AgendamentoRecord | null> {
   const explicitOs = extractOsCode(text);
   const all = await sheetsService.listAgendamentos();
   const mine = all.filter(
     (b) =>
-      b.Unidade_Moto === idMoto &&
+      b.Unidade_Moto.toUpperCase() === idMoto.toUpperCase() &&
       !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
       !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
   );
 
   if (explicitOs) {
-    return mine.find((b) => b.ID_OS.toUpperCase() === explicitOs) || null;
+    const exact = mine.find((b) => b.ID_OS.toUpperCase() === explicitOs);
+    if (!exact) return null;
+    if (preferStatuses.length > 0 && !preferStatuses.includes(exact.Status_OS.toLowerCase())) {
+      return null;
+    }
+    return exact;
   }
 
-  // Prefer today's bookings matching preferred statuses first
+  // Prefer today's bookings matching preferred statuses strictly
   const todayMine = mine
     .filter((b) => b.Data_Servico === todayIso)
     .sort((a, b) => a.Horario.localeCompare(b.Horario));
@@ -73,9 +79,13 @@ async function resolveActiveOsForWasher(
     if (hitToday) return hitToday;
   }
 
-  // Fallback to any upcoming/active booking matching preferred statuses
+  if (!allowUpcomingFallback) {
+    return null;
+  }
+
+  // Optional fallback to upcoming bookings strictly within preferred statuses (never concluded/inactive!)
   const sortedUpcoming = mine
-    .filter((b) => b.Data_Servico >= todayIso)
+    .filter((b) => b.Data_Servico > todayIso)
     .sort((a, b) =>
       a.Data_Servico === b.Data_Servico
         ? a.Horario.localeCompare(b.Horario)
@@ -87,7 +97,7 @@ async function resolveActiveOsForWasher(
     if (hitAny) return hitAny;
   }
 
-  return todayMine[0] || sortedUpcoming[0] || null;
+  return null;
 }
 
 export async function handleWasherIncomingWhatsApp(
@@ -100,135 +110,160 @@ export async function handleWasherIncomingWhatsApp(
   const cmd = normalizeCmd(input.text);
   const portalLink = buildWasherPortalMagicLink(washer.ID_Moto);
 
-  // 1. Foto enviada diretamente pelo WhatsApp do lavador
+  // 1. Foto enviada diretamente pelo WhatsApp do lavador (serializada por lavador para lotes de 4 fotos!)
   if (input.hasImage || input.imageBuffer) {
+    return sheetsService.withLock(`washer-wa-photo:${washer.ID_Moto.toUpperCase()}`, async () => {
+      const targetOs = await resolveActiveOsForWasher(
+        washer.ID_Moto,
+        input.text,
+        ['em_deslocamento', 'confirmado'],
+        todayIso,
+        true
+      );
+
+      if (!targetOs) {
+        return {
+          action: 'photo_no_os',
+          bubbles: [
+            `📸 Recebi sua foto, ${firstName}, mas não encontrei nenhuma OS ativa hoje para anexar.\n\nAbra seu painel para escolher a OS certa:\n${portalLink}`,
+          ],
+        };
+      }
+
+      const media =
+        input.imageBuffer && input.imageBuffer.length > 0
+          ? { buffer: input.imageBuffer, mimeType: input.imageMimeType || 'image/jpeg' }
+          : input.rawMessage
+            ? await notificationService.downloadWhatsAppMediaBase64(input.rawMessage)
+            : null;
+
+      if (!media) {
+        return {
+          action: 'photo_download_failed',
+          bubbles: [
+            `📸 Não consegui baixar essa foto pelo WhatsApp agora. Envie direto pelo seu painel (é super rápido!):\n${buildWasherPortalMagicLink(washer.ID_Moto, targetOs.ID_OS)}`,
+          ],
+        };
+      }
+
+      const currentSummary = await sheetsService.getOsPhotoSummary(targetOs.ID_OS);
+      let stage: OsPhotoStage;
+      if (/\b(depois|after|final|pronto)\b/.test(cmd)) {
+        stage = 'after';
+      } else if (/\b(antes|before|inicio|comeco)\b/.test(cmd)) {
+        stage = 'before';
+      } else {
+        stage = currentSummary.beforeCount < REQUIRED_PHOTOS_PER_STAGE ? 'before' : 'after';
+      }
+
+      const { summary } = await sheetsService.saveOsPhoto({
+        osCode: targetOs.ID_OS,
+        stage,
+        buffer: media.buffer,
+        mimeType: media.mimeType,
+        uploadedByMoto: washer.ID_Moto,
+      });
+
+      const stageLabel = stage === 'before' ? 'ANTES' : 'DEPOIS';
+      const nextHint = summary.readyToComplete
+        ? `✅ Todas as fotos obrigatórias estão completas! Você já pode responder *concluir* ou finalizar no painel.`
+        : summary.beforeCount < REQUIRED_PHOTOS_PER_STAGE
+          ? `Faltam *${REQUIRED_PHOTOS_PER_STAGE - summary.beforeCount}* foto(s) ANTES e *${Math.max(0, REQUIRED_PHOTOS_PER_STAGE - summary.afterCount)}* DEPOIS.`
+          : `Fotos ANTES completas! Faltam *${REQUIRED_PHOTOS_PER_STAGE - summary.afterCount}* foto(s) DEPOIS.`;
+
+      return {
+        action: 'photo_saved',
+        bubbles: [
+          [
+            `📸 *Foto ${stageLabel} registrada na OS ${targetOs.ID_OS}!*`,
+            `• Antes: *${summary.beforeCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
+            `• Depois: *${summary.afterCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
+            ``,
+            nextHint,
+          ].join('\n'),
+        ],
+      };
+    });
+  }
+
+  // 2. Comandos operacionais de mudança de status TÊM PRIORIDADE sobre palavras informativas ("hoje", "lavagens")
+
+  // 2.1. Concluir Serviço (exige 4 fotos antes + 4 fotos depois!)
+  if (/\b(concluir|finalizar|terminei|concluido|finalizado)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
       washer.ID_Moto,
       input.text,
       ['em_deslocamento', 'confirmado'],
-      todayIso
+      todayIso,
+      true
     );
-
     if (!targetOs) {
       return {
-        action: 'photo_no_os',
+        action: 'complete_not_found',
         bubbles: [
-          `📸 Recebi sua foto, ${firstName}, mas não encontrei nenhuma OS ativa hoje para anexar.\n\nAbra seu painel para escolher a OS certa:\n${portalLink}`,
+          `Não encontrei nenhuma OS em andamento para concluir, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
         ],
       };
     }
 
-    const media =
-      input.imageBuffer && input.imageBuffer.length > 0
-        ? { buffer: input.imageBuffer, mimeType: input.imageMimeType || 'image/jpeg' }
-        : input.rawMessage
-          ? await notificationService.downloadWhatsAppMediaBase64(input.rawMessage)
-          : null;
-
-    if (!media) {
+    try {
+      const res = await handleWasherOperationalAction({
+        osCode: targetOs.ID_OS,
+        status: 'concluido',
+        requirePhotos: true,
+      });
       return {
-        action: 'photo_download_failed',
+        action: 'completed',
         bubbles: [
-          `📸 Não consegui baixar essa foto pelo WhatsApp agora. Envie direto pelo seu painel (é super rápido!):\n${buildWasherPortalMagicLink(washer.ID_Moto, targetOs.ID_OS)}`,
+          [
+            `✅ *Lavagem concluída com sucesso!*`,
+            `🧾 OS *${res.record.ID_OS}* — ${res.record.Cliente_Nome} (${res.record.Veiculo})`,
+            `O cliente já recebeu a confirmação no WhatsApp! 💚`,
+            res.chargeSent
+              ? `💳 *Pix oficial enviado automaticamente ao cliente pela Eco Jato!*`
+              : ``,
+            ``,
+            `📲 Ver seu painel e comissões:`,
+            portalLink,
+          ]
+            .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+            .join('\n'),
         ],
       };
+    } catch (error) {
+      if (error instanceof PhotosRequiredError) {
+        return {
+          action: 'photos_required',
+          bubbles: [
+            [
+              `📸 *Faltam fotos para concluir a OS ${targetOs.ID_OS}!*`,
+              `• Fotos ANTES: *${error.photoSummary.beforeCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
+              `• Fotos DEPOIS: *${error.photoSummary.afterCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
+              ``,
+              `Envie as fotos faltantes por aqui (com legenda *antes* ou *depois*) ou direto pelo seu painel:`,
+              buildWasherPortalMagicLink(washer.ID_Moto, targetOs.ID_OS),
+            ].join('\n'),
+          ],
+        };
+      }
+      throw error;
     }
-
-    const currentSummary = await sheetsService.getOsPhotoSummary(targetOs.ID_OS);
-    let stage: OsPhotoStage;
-    if (/\b(depois|after|final|pronto)\b/.test(cmd)) {
-      stage = 'after';
-    } else if (/\b(antes|before|inicio|comeco)\b/.test(cmd)) {
-      stage = 'before';
-    } else {
-      stage = currentSummary.beforeCount < REQUIRED_PHOTOS_PER_STAGE ? 'before' : 'after';
-    }
-
-    const { summary } = await sheetsService.saveOsPhoto({
-      osCode: targetOs.ID_OS,
-      stage,
-      buffer: media.buffer,
-      mimeType: media.mimeType,
-      uploadedByMoto: washer.ID_Moto,
-    });
-
-    const stageLabel = stage === 'before' ? 'ANTES' : 'DEPOIS';
-    const nextHint = summary.readyToComplete
-      ? `✅ Todas as fotos obrigatórias estão completas! Você já pode responder *concluir* ou finalizar no painel.`
-      : summary.beforeCount < REQUIRED_PHOTOS_PER_STAGE
-        ? `Faltam *${REQUIRED_PHOTOS_PER_STAGE - summary.beforeCount}* foto(s) ANTES e *${Math.max(0, REQUIRED_PHOTOS_PER_STAGE - summary.afterCount)}* DEPOIS.`
-        : `Fotos ANTES completas! Faltam *${REQUIRED_PHOTOS_PER_STAGE - summary.afterCount}* foto(s) DEPOIS.`;
-
-    return {
-      action: 'photo_saved',
-      bubbles: [
-        [
-          `📸 *Foto ${stageLabel} registrada na OS ${targetOs.ID_OS}!*`,
-          `• Antes: *${summary.beforeCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
-          `• Depois: *${summary.afterCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
-          ``,
-          nextHint,
-        ].join('\n'),
-      ],
-    };
   }
 
-  // 2. Comando: Agenda / Hoje / Rota
-  if (/\b(agenda|hoje|rota|agendamentos|servicos|lavagens)\b/.test(cmd)) {
-    const allBookings = await sheetsService.listAgendamentos();
-    const todayBookings = allBookings.filter(
-      (b) =>
-        b.Unidade_Moto === washer.ID_Moto &&
-        b.Data_Servico === todayIso &&
-        !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
-        !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
-    );
-    const msg = notificationService.buildWasherDailyScheduleText({
-      washer,
-      dateIso: todayIso,
-      bookings: todayBookings,
-    });
-    return { action: 'agenda', bubbles: [msg] };
-  }
-
-  // 3. Comando: Comissões / Ciclo / Meta / Ganhos
-  if (/\b(comissao|comissoes|ciclo|extrato|meta|ganhos|fechamento|saldo|mes)\b/.test(cmd)) {
-    const report = await sheetsService.getWasherCycleReport(washer.ID_Moto, undefined, ref);
-    const metaText = report.isWithinFixedSalaryGoal
-      ? `${report.confirmedWashesCount}/${report.goalLimit} lavagens (faltam ${report.goalLimit - report.confirmedWashesCount} para liberar comissão por lavagem)`
-      : `${report.confirmedWashesCount}/${report.goalLimit} lavagens — Meta batida! 🎉`;
-
-    const msg = [
-      `💰 *Resumo do Ciclo ${report.cycle.cycleKey} — ${firstName}*`,
-      `📅 *Período:* ${report.cycle.label}`,
-      `🔒 *Fecha no último dia útil:* ${report.cycle.closingDateBR}`,
-      ``,
-      `🛵 *Meta 50 Lavagens:* ${metaText}`,
-      `✅ *Concluídas no ciclo:* ${report.completedWashesCount}`,
-      `💵 *Comissão Lavagens (51ª+):* ${formatBRL(report.washBaseCommissionTotal)}`,
-      `✨ *Comissão Extras em Campo (${report.fieldExtrasPaidCount} pagos):* ${formatBRL(report.fieldExtrasCommissionTotal)}`,
-      `🏆 *Total de Comissões a Receber:* *${formatBRL(report.totalCommissionToReceive)}*`,
-      ``,
-      `📲 *Ver extrato detalhado no painel:*`,
-      portalLink,
-    ].join('\n');
-
-    return { action: 'cycle_report', bubbles: [msg] };
-  }
-
-  // 4. Comando: Sair a Caminho
+  // 2.2. Sair a Caminho
   if (/\b(a caminho|caminho|sair|deslocamento|indo)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
       washer.ID_Moto,
       input.text,
       ['confirmado'],
-      todayIso
+      todayIso,
+      true
     );
     if (!targetOs) {
       return {
         action: 'en_route_not_found',
         bubbles: [
-          `🛵 Não encontrei nenhuma OS confirmada aguardando saída hoje, ${firstName}.\n\nVeja sua agenda completa no painel:\n${portalLink}`,
+          `🛵 Não encontrei nenhuma OS confirmada aguardando saída, ${firstName}.\n\nVeja sua agenda completa no painel:\n${portalLink}`,
         ],
       };
     }
@@ -245,21 +280,27 @@ export async function handleWasherIncomingWhatsApp(
           `🧾 OS *${res.record.ID_OS}* — ${res.record.Cliente_Nome} (${res.record.Horario})`,
           `📍 ${res.record.Endereco}`,
           `✅ O cliente já foi avisado no WhatsApp!`,
+          res.chargeSent
+            ? `💳 *Cobrança Pix oficial também foi enviada ao cliente pelo WhatsApp da Eco Jato!*`
+            : ``,
           ``,
           `📲 Enviar fotos / gerar extra no painel:`,
           buildWasherPortalMagicLink(washer.ID_Moto, res.record.ID_OS),
-        ].join('\n'),
+        ]
+          .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+          .join('\n'),
       ],
     };
   }
 
-  // 4.5. Comando: Cheguei no local / Portaria (avisa cliente pelo WhatsApp oficial da Eco Jato)
+  // 2.3. Cheguei no local / Portaria
   if (/\b(cheguei|no local|portaria|estou aqui)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
       washer.ID_Moto,
       input.text,
       ['em_deslocamento', 'confirmado'],
-      todayIso
+      todayIso,
+      true
     );
     if (!targetOs) {
       return {
@@ -301,19 +342,20 @@ export async function handleWasherIncomingWhatsApp(
     }
   }
 
-  // 4.8. Comando: Cobrar / Enviar Pix oficial da OS pela Eco Jato
+  // 2.4. Cobrar / Enviar Pix oficial da OS pela Eco Jato
   if (/\b(cobrar|cobranca|enviar pix|mandar pix)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
       washer.ID_Moto,
       input.text,
       ['em_deslocamento', 'confirmado', 'concluido'],
-      todayIso
+      todayIso,
+      true
     );
     if (!targetOs) {
       return {
         action: 'charge_not_found',
         bubbles: [
-          `💳 Não encontrei nenhuma OS ativa hoje para enviar cobrança, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
+          `💳 Não encontrei nenhuma OS ativa para enviar cobrança, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
         ],
       };
     }
@@ -322,73 +364,62 @@ export async function handleWasherIncomingWhatsApp(
       trigger: 'manual',
       idMoto: washer.ID_Moto,
     });
+    const chargeVal = await sheetsService.getRemainingOsChargeAmount(targetOs);
     return {
       action: charge.alreadyPaid ? 'already_paid' : 'charge_sent',
       bubbles: [
         charge.alreadyPaid
           ? `✅ A OS *${targetOs.ID_OS}* (${targetOs.Cliente_Nome}) já está *PAGA* via Pix!`
-          : `💳 *Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato* para o cliente da OS *${targetOs.ID_OS}* (${formatBRL(targetOs.Valor_Total)})!\n\nAssim que o cliente pagar, aviso você aqui na hora! 📲`,
+          : `💳 *Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato* para o cliente da OS *${targetOs.ID_OS}* (${formatBRL(chargeVal)})!\n\nAssim que o cliente pagar, aviso você aqui na hora! 📲`,
       ],
     };
   }
 
-  // 5. Comando: Concluir Serviço (exige 4 fotos antes + 4 fotos depois!)
-  if (/\b(concluir|finalizar|terminei|concluido|finalizado)\b/.test(cmd)) {
-    const targetOs = await resolveActiveOsForWasher(
-      washer.ID_Moto,
-      input.text,
-      ['em_deslocamento', 'confirmado'],
-      todayIso
+  // 3. Comando informativo: Agenda / Hoje / Rota
+  if (/\b(agenda|hoje|rota|agendamentos|servicos|lavagens)\b/.test(cmd)) {
+    const allBookings = await sheetsService.listAgendamentos();
+    const todayBookings = allBookings.filter(
+      (b) =>
+        b.Unidade_Moto.toUpperCase() === washer.ID_Moto.toUpperCase() &&
+        b.Data_Servico === todayIso &&
+        !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
+        !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase()) &&
+        b.Status_OS.toLowerCase() !== 'aguardando_pagamento'
     );
-    if (!targetOs) {
-      return {
-        action: 'complete_not_found',
-        bubbles: [
-          `Não encontrei nenhuma OS em andamento para concluir, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
-        ],
-      };
-    }
-
-    try {
-      const res = await handleWasherOperationalAction({
-        osCode: targetOs.ID_OS,
-        status: 'concluido',
-        requirePhotos: true,
-      });
-      return {
-        action: 'completed',
-        bubbles: [
-          [
-            `✅ *Lavagem concluída com sucesso!*`,
-            `🧾 OS *${res.record.ID_OS}* — ${res.record.Cliente_Nome} (${res.record.Veiculo})`,
-            `O cliente já recebeu a confirmação no WhatsApp! 💚`,
-            ``,
-            `📲 Ver seu painel e comissões:`,
-            portalLink,
-          ].join('\n'),
-        ],
-      };
-    } catch (error) {
-      if (error instanceof PhotosRequiredError) {
-        return {
-          action: 'photos_required',
-          bubbles: [
-            [
-              `📸 *Faltam fotos para concluir a OS ${targetOs.ID_OS}!*`,
-              `• Fotos ANTES: *${error.photoSummary.beforeCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
-              `• Fotos DEPOIS: *${error.photoSummary.afterCount}/${REQUIRED_PHOTOS_PER_STAGE}*`,
-              ``,
-              `Envie as fotos faltantes por aqui (com legenda *antes* ou *depois*) ou direto pelo seu painel:`,
-              buildWasherPortalMagicLink(washer.ID_Moto, targetOs.ID_OS),
-            ].join('\n'),
-          ],
-        };
-      }
-      throw error;
-    }
+    const msg = notificationService.buildWasherDailyScheduleText({
+      washer,
+      dateIso: todayIso,
+      bookings: todayBookings,
+    });
+    return { action: 'agenda', bubbles: [msg] };
   }
 
-  // 6. Menu padrão / Painel / Extras / Fotos
+  // 4. Comando informativo: Comissões / Ciclo / Meta / Ganhos
+  if (/\b(comissao|comissoes|ciclo|extrato|meta|ganhos|fechamento|saldo|mes)\b/.test(cmd)) {
+    const report = await sheetsService.getWasherCycleReport(washer.ID_Moto, undefined, ref);
+    const metaText = report.isWithinFixedSalaryGoal
+      ? `${report.confirmedWashesCount}/${report.goalLimit} lavagens (faltam ${report.goalLimit - report.confirmedWashesCount} para liberar comissão por lavagem)`
+      : `${report.confirmedWashesCount}/${report.goalLimit} lavagens — Meta batida! 🎉`;
+
+    const msg = [
+      `💰 *Resumo do Ciclo ${report.cycle.cycleKey} — ${firstName}*`,
+      `📅 *Período:* ${report.cycle.label}`,
+      `🔒 *Fecha no último dia útil:* ${report.cycle.closingDateBR}`,
+      ``,
+      `🛵 *Meta 50 Lavagens:* ${metaText}`,
+      `✅ *Concluídas no ciclo:* ${report.completedWashesCount}`,
+      `💵 *Comissão Lavagens (51ª+):* ${formatBRL(report.washBaseCommissionTotal)}`,
+      `✨ *Comissão Extras em Campo (${report.fieldExtrasPaidCount} pagos):* ${formatBRL(report.fieldExtrasCommissionTotal)}`,
+      `🏆 *Total de Comissões a Receber:* *${formatBRL(report.totalCommissionToReceive)}*`,
+      ``,
+      `📲 *Ver extrato detalhado no painel:*`,
+      portalLink,
+    ].join('\n');
+
+    return { action: 'cycle_report', bubbles: [msg] };
+  }
+
+  // 5. Menu padrão / Painel / Extras / Fotos
   const menu = [
     `👋 *Olá, ${firstName}!* (${washer.ID_Moto} — Canal do Lavador Eco Jato)`,
     ``,
@@ -397,6 +428,7 @@ export async function handleWasherIncomingWhatsApp(
     `• Digite *comissao* — ver ciclo mensal (fecha no último dia útil) e ganhos`,
     `• Digite *a caminho* — avisar o cliente pela Eco Jato que você saiu`,
     `• Digite *cheguei* — avisar o cliente pela Eco Jato que chegou no local`,
+    `• Digite *cobrar* — enviar/reenviar Pix oficial da OS pela Eco Jato`,
     `• Digite *concluir* — finalizar OS (após 4 fotos antes + 4 depois)`,
     `• Envie fotos com legenda *antes* ou *depois* — ou suba pelo painel`,
     ``,

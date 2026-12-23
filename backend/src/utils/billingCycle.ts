@@ -15,6 +15,43 @@ const BRAZIL_FIXED_HOLIDAYS_MMDD = new Set([
   '12-25', // Natal
 ]);
 
+const movableHolidaysCache = new Map<number, Set<string>>();
+
+/**
+ * Calcula a data da Páscoa (algoritmo gregoriano Meeus/Jones/Butcher)
+ * e deriva os feriados bancários móveis nacionais (Carnaval, Sexta-Feira Santa, Corpus Christi).
+ */
+function getMovableBrazilianHolidays(year: number): Set<string> {
+  const cached = movableHolidaysCache.get(year);
+  if (cached) return cached;
+
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31); // 3 = Março, 4 = Abril
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+
+  const easterIso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const set = new Set<string>([
+    addDaysToIsoDate(easterIso, -48), // Segunda de Carnaval
+    addDaysToIsoDate(easterIso, -47), // Terça de Carnaval
+    addDaysToIsoDate(easterIso, -2),  // Sexta-Feira Santa
+    addDaysToIsoDate(easterIso, 60),  // Corpus Christi
+  ]);
+
+  movableHolidaysCache.set(year, set);
+  return set;
+}
+
 export interface BillingCycleRange {
   cycleKey: string; // AAAA-MM
   startDate: string; // AAAA-MM-DD (inclusive)
@@ -31,11 +68,12 @@ export function isBrazilianBusinessDay(isoDate: string): boolean {
   if (dow === 0 || dow === 6) return false;
   const mmdd = `${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   if (BRAZIL_FIXED_HOLIDAYS_MMDD.has(mmdd)) return false;
+  if (getMovableBrazilianHolidays(y).has(isoDate)) return false;
   return true;
 }
 
 /**
- * Retorna a data ISO (AAAA-MM-DD) do último dia útil (segunda a sexta, excluindo feriados nacionais fixos)
+ * Retorna a data ISO (AAAA-MM-DD) do último dia útil (segunda a sexta, excluindo feriados nacionais fixos e móveis)
  * para um dado ano/mês (month: 1..12).
  */
 export function getLastBusinessDayOfMonth(year: number, month: number): string {

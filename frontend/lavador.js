@@ -82,14 +82,41 @@
   // Image Compression (<canvas> JPEG max 1280px, quality 0.78)
   // ===========================================================================
 
-  function compressImageFile(file, maxWidth = 1280, quality = 0.78) {
+  async function compressImageFile(file, maxWidth = 1280, quality = 0.78) {
+    // Usa createImageBitmap quando disponível (muito mais leve em RAM para fotos 10-12MB em celulares Android)
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(file);
+      try {
+        let { width, height } = bitmap;
+        if (width > maxWidth || height > maxWidth) {
+          if (width >= height) {
+            height = Math.round((height * maxWidth) / width);
+            width = maxWidth;
+          } else {
+            width = Math.round((width * maxWidth) / height);
+            height = maxWidth;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        return canvas.toDataURL('image/jpeg', quality);
+      } finally {
+        bitmap.close?.();
+      }
+    }
+
     return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error('Falha ao ler o arquivo de imagem.'));
-      reader.onload = () => {
-        const img = new Image();
-        img.onerror = () => reject(new Error('Imagem inválida ou corrompida.'));
-        img.onload = () => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Imagem inválida ou corrompida.'));
+      };
+      img.onload = () => {
+        try {
           let { width, height } = img;
           if (width > maxWidth || height > maxWidth) {
             if (width >= height) {
@@ -105,12 +132,12 @@
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           ctx.drawImage(img, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL('image/jpeg', quality);
-          resolve(dataUrl);
-        };
-        img.src = reader.result;
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
       };
-      reader.readAsDataURL(file);
+      img.src = objectUrl;
     });
   }
 
@@ -919,28 +946,42 @@
       }
     });
 
-    // File input handler -> compress & upload
+    // File input handler -> compress & upload (suporta seleção múltipla de até 4 fotos de uma vez!)
     $('photo-file-input').addEventListener('change', async (e) => {
-      const file = e.target.files?.[0];
-      const target = state.pendingPhotoTarget;
-      if (!file || !target) return;
+      const files = Array.from(e.target.files || []).slice(0, 8);
+      const target = state.pendingPhotoTarget ? { ...state.pendingPhotoTarget } : null;
+      state.pendingPhotoTarget = null;
+      e.target.value = '';
+      if (files.length === 0 || !target) return;
 
-      showToast('📤 Enviando foto...');
+      const label = target.stage === 'before' ? 'ANTES' : 'DEPOIS';
+      let uploaded = 0;
+      let lastSummary = null;
+
       try {
-        const imageDataUrl = await compressImageFile(file);
-        const res = await api(`/api/washer/os/${encodeURIComponent(target.osCode)}/photos`, {
-          method: 'POST',
-          body: JSON.stringify({ stage: target.stage, imageDataUrl }),
-        });
-        const label = target.stage === 'before' ? 'ANTES' : 'DEPOIS';
-        showToast(
-          `📸 Foto ${label} salva! (${res.summary.beforeCount}/4 antes • ${res.summary.afterCount}/4 depois)`
-        );
+        for (let i = 0; i < files.length; i += 1) {
+          showToast(
+            files.length > 1
+              ? `📤 Enviando foto ${i + 1} de ${files.length} (${label})...`
+              : `📤 Enviando foto (${label})...`
+          );
+          const imageDataUrl = await compressImageFile(files[i]);
+          const res = await api(`/api/washer/os/${encodeURIComponent(target.osCode)}/photos`, {
+            method: 'POST',
+            body: JSON.stringify({ stage: target.stage, imageDataUrl }),
+          });
+          uploaded += 1;
+          lastSummary = res.summary;
+        }
+        if (lastSummary) {
+          showToast(
+            `📸 ${uploaded} foto(s) ${label} salva(s)! (${lastSummary.beforeCount}/4 antes • ${lastSummary.afterCount}/4 depois)`
+          );
+        }
         await loadSchedule();
       } catch (err) {
         showToast(err.message || 'Não foi possível enviar a foto.', 'error');
-      } finally {
-        state.pendingPhotoTarget = null;
+        if (uploaded > 0) await loadSchedule();
       }
     });
 

@@ -24,10 +24,35 @@ export interface OutboundMessageLog {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const MAX_OUTBOX_LOG_ENTRIES = 300;
+
+function escapeHtmlEmail(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function redactSensitiveTextForLog(body: string): string {
+  // Oculta códigos OTP de 4 dígitos nos logs do painel admin
+  return body.replace(/👉 \*(\d{4})\*/g, '👉 ****');
+}
 
 export class NotificationService {
   private readonly outboxLog: OutboundMessageLog[] = [];
   private mailer: nodemailer.Transporter | null = null;
+
+  private recordOutbox(entry: OutboundMessageLog): void {
+    this.outboxLog.push({
+      ...entry,
+      body: redactSensitiveTextForLog(entry.body),
+    });
+    if (this.outboxLog.length > MAX_OUTBOX_LOG_ENTRIES) {
+      this.outboxLog.splice(0, this.outboxLog.length - MAX_OUTBOX_LOG_ENTRIES);
+    }
+  }
 
   public getOutboxLog(): OutboundMessageLog[] {
     return [...this.outboxLog];
@@ -108,7 +133,7 @@ export class NotificationService {
     const message = text.trim();
     if (!phone || !message) return;
 
-    this.outboxLog.push({
+    this.recordOutbox({
       channel: 'whatsapp',
       to: phone,
       body: message,
@@ -711,22 +736,22 @@ export class NotificationService {
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0B251B; border: 1px solid #D4E4DC; border-radius: 12px; overflow: hidden;">
         <div style="background: #054A26; color: #FFFFFF; padding: 20px 24px;">
           <h2 style="margin: 0; font-size: 20px;">Eco Jato Delivery — Nova OS Confirmada</h2>
-          <p style="margin: 6px 0 0; opacity: 0.9;">OS ${record.ID_OS} • ${formatISOToBR(record.Data_Servico)} às ${record.Horario}</p>
+          <p style="margin: 6px 0 0; opacity: 0.9;">OS ${escapeHtmlEmail(record.ID_OS)} • ${escapeHtmlEmail(formatISOToBR(record.Data_Servico))} às ${escapeHtmlEmail(record.Horario)}</p>
         </div>
         <div style="padding: 24px; background: #FFFFFF;">
-          <p style="margin-top: 0;">Olá, <strong>${washerFullName}</strong> (${washer.ID_Moto})!</p>
-          <p style="margin-top: 0; color: #3B5B4E; font-size: 13px;">${paymentIntro}</p>
+          <p style="margin-top: 0;">Olá, <strong>${escapeHtmlEmail(washerFullName)}</strong> (${escapeHtmlEmail(washer.ID_Moto)})!</p>
+          <p style="margin-top: 0; color: #3B5B4E; font-size: 13px;">${escapeHtmlEmail(paymentIntro)}</p>
           <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Cliente:</td><td style="padding: 6px 0;"><strong>${record.Cliente_Nome}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Endereço:</td><td style="padding: 6px 0;">${record.Endereco}</td></tr>
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Veículo:</td><td style="padding: 6px 0;">${record.Veiculo} — Placa <strong>${record.Placa}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Serviço:</td><td style="padding: 6px 0;"><strong>${record.Servico}</strong></td></tr>
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Extras:</td><td style="padding: 6px 0;">${record.Extras_Adicionais || 'Nenhum'}</td></tr>
-            <tr><td style="padding: 6px 0; color: #4A6A5C;">Pagamento:</td><td style="padding: 6px 0;">${paymentLineLabel}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Cliente:</td><td style="padding: 6px 0;"><strong>${escapeHtmlEmail(record.Cliente_Nome)}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Endereço:</td><td style="padding: 6px 0;">${escapeHtmlEmail(record.Endereco)}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Veículo:</td><td style="padding: 6px 0;">${escapeHtmlEmail(record.Veiculo)} — Placa <strong>${escapeHtmlEmail(record.Placa)}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Serviço:</td><td style="padding: 6px 0;"><strong>${escapeHtmlEmail(record.Servico)}</strong></td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Extras:</td><td style="padding: 6px 0;">${escapeHtmlEmail(record.Extras_Adicionais || 'Nenhum')}</td></tr>
+            <tr><td style="padding: 6px 0; color: #4A6A5C;">Pagamento:</td><td style="padding: 6px 0;">${escapeHtmlEmail(paymentLineLabel)}</td></tr>
           </table>
           <div style="background: #ECF6F0; border-left: 4px solid #054A26; padding: 12px 16px; border-radius: 6px; margin: 16px 0;">
             <strong>Progresso Mensal / Comissão:</strong><br/>
-            ${commission.operationalLabel}
+            ${escapeHtmlEmail(commission.operationalLabel)}
           </div>
           <div style="margin: 24px 0; display: flex; gap: 12px;">
             <a href="${links.aCaminhoUrl}" style="display: inline-block; background: #0891AF; color: #FFFFFF; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: bold; margin-right: 10px;">🛵 Estou a Caminho</a>
@@ -734,8 +759,8 @@ export class NotificationService {
           </div>
           <p style="font-size: 12px; color: #4A6A5C;">
             Links diretos:<br/>
-            A Caminho: ${links.aCaminhoShielded}<br/>
-            Concluir: ${links.concluirShielded}
+            A Caminho: ${escapeHtmlEmail(links.aCaminhoShielded)}<br/>
+            Concluir: ${escapeHtmlEmail(links.concluirShielded)}
           </p>
         </div>
       </div>
@@ -745,7 +770,7 @@ export class NotificationService {
       .filter((addr): addr is string => Boolean(addr && addr.trim()))
       .join(', ');
 
-    this.outboxLog.push({
+    this.recordOutbox({
       channel: 'email',
       to: recipients || 'sem-email@local',
       subject,
@@ -767,6 +792,49 @@ export class NotificationService {
       text: textBody,
       html: htmlBody,
     });
+  }
+
+  public async sendCustomerPreWashReminderWhatsApp(params: {
+    record: AgendamentoRecord;
+    washer: LavadorRecord;
+  }): Promise<void> {
+    const { record, washer } = params;
+    const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'cliente';
+    const washerName = `${washer.Nome} ${washer.Sobrenome}`.trim();
+    const message = [
+      `⏰ *Lembrete da sua lavagem Eco Jato Delivery!*`,
+      ``,
+      `Olá, ${firstName}! Hoje às *${record.Horario}* nossa unidade móvel vai cuidar do seu *${record.Veiculo}* (${record.Placa}).`,
+      `📍 *Local:* ${record.Endereco}`,
+      `🛵 *Lavador:* ${washerName} — ${washer.Moto_Modelo} ${washer.Cor}`,
+      ``,
+      `💧 Só lembrando de deixar *1 ponto de água (torneira)* e *1 tomada 110V* acessíveis. Avisaremos aqui assim que ele sair a caminho! 😊`,
+    ].join('\n');
+
+    await this.sendWhatsAppText(record.Cliente_Whats, message);
+  }
+
+  public async sendCustomerPostpaidOverdueReminderWhatsApp(params: {
+    record: AgendamentoRecord;
+    paymentUrl: string;
+    pixCopiaCola: string;
+    amountToCharge: number;
+  }): Promise<void> {
+    const { record, paymentUrl, pixCopiaCola, amountToCharge } = params;
+    const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'cliente';
+    const bubble1 = [
+      `💚 *Lembrete gentil — Pix da sua 1ª lavagem Eco Jato*`,
+      ``,
+      `Olá, ${firstName}! Esperamos que o seu *${record.Veiculo}* tenha ficado brilhando! ✨`,
+      `Ainda não identificamos o pagamento da OS *${record.ID_OS}* (${formatBRL(amountToCharge)}). Geramos um link/código Pix atualizado para facilitar:`,
+      ``,
+      `🔗 *Link oficial Eco Jato:*`,
+      paymentUrl,
+      ``,
+      `Ou copie o *Pix Copia e Cola* na próxima mensagem. Qualquer dúvida, é só responder por aqui!`,
+    ].join('\n');
+
+    await this.sendWhatsAppBubbles(record.Cliente_Whats, [bubble1, pixCopiaCola]);
   }
 }
 

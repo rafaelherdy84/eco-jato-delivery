@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,12 +9,14 @@ import { env, normalizeBasePath } from './config/env.js';
 import {
   BASE_SERVICES,
   EXTRA_SERVICES,
+  INACTIVE_BOOKING_STATUSES,
   MONTHLY_FIXED_SALARY_GOAL,
   STANDARD_SLOTS,
   formatBRL,
 } from './config/catalog.js';
 import { formatISOToBR, getBelemNow } from './utils/dateNormalizer.js';
 import { verifyActionToken, type WasherActionStatus } from './utils/actionLinks.js';
+import { createRateLimiter } from './utils/rateLimiter.js';
 import {
   createCustomerOtp,
   maskCustomerName,
@@ -22,7 +25,7 @@ import {
 } from './utils/customerAuth.js';
 import { buildWasherPortalMagicLink } from './utils/washerAuth.js';
 import { sheetsService } from './services/sheetsService.js';
-import { mercadoPagoService } from './services/mercadopago.js';
+import { isPixExpired, mercadoPagoService } from './services/mercadopago.js';
 import { calendarService } from './services/calendarService.js';
 import { notificationService } from './services/notificationService.js';
 import {
@@ -31,6 +34,7 @@ import {
   confirmExtraPaymentAndDispatch,
   confirmPaymentAndDispatch,
   createBookingWithPix,
+  generateOrSendBookingCharge,
   handleWasherOperationalAction,
 } from './services/bookingOrchestrator.js';
 import { whatsappAgentService } from './services/whatsappAgent.js';
@@ -55,12 +59,26 @@ function isDuplicateWhatsappMessage(msgId: string): boolean {
   return false;
 }
 
+function escapeHtmlServer(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 const createBookingSchema = z.object({
   clienteNome: z.string().min(2, 'Informe seu nome completo.'),
   clienteWhats: z.string().min(8, 'Informe um WhatsApp válido com DDD.'),
   endereco: z.string().min(5, 'Informe o endereço completo em Belém ou Ananindeua.'),
   veiculo: z.string().min(2, 'Informe o modelo do veículo.'),
-  placa: z.string().min(6, 'Informe a placa do veículo.'),
+  placa: z
+    .string()
+    .refine(
+      (v) => v.replace(/[^A-Za-z0-9]/g, '').length >= 7,
+      'Informe a placa completa do veículo (7 caracteres).'
+    ),
   servico: z.string().min(3, 'Selecione um serviço base.'),
   extras: z.array(z.string()).optional().default([]),
   data: z.string().min(4, 'Selecione a data do atendimento.'),
@@ -82,28 +100,33 @@ function renderWasherActionHtml(params: {
   ctaUrl?: string;
   ctaLabel?: string;
 }): string {
-  const accent = params.ok ? '#0D5C4A' : '#B91C1C';
+  const accent = params.ok ? '#054A26' : '#B91C1C';
+  const safeTitle = escapeHtmlServer(params.title);
+  const safeSubtitle = escapeHtmlServer(params.subtitle);
+  const safeDetails = params.details ? escapeHtmlServer(params.details) : '';
+  const safeCtaUrl = params.ctaUrl ? escapeHtmlServer(params.ctaUrl) : '';
+  const safeCtaLabel = params.ctaLabel ? escapeHtmlServer(params.ctaLabel) : '';
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${params.title} — Eco Jato Delivery</title>
+  <title>${safeTitle} — Eco Jato Delivery</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #F1F7F5; color: #102A24; margin: 0; padding: 24px; display: flex; min-height: 100vh; align-items: center; justify-content: center; box-sizing: border-box; }
-    .card { background: #FFF; max-width: 440px; width: 100%; border-radius: 18px; padding: 28px; box-shadow: 0 12px 32px rgba(13,92,74,0.12); border-top: 6px solid ${accent}; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #F4F7F6; color: #0A2417; margin: 0; padding: 24px; display: flex; min-height: 100vh; align-items: center; justify-content: center; box-sizing: border-box; }
+    .card { background: #FFF; max-width: 440px; width: 100%; border-radius: 18px; padding: 28px; box-shadow: 0 12px 32px rgba(5,74,38,0.12); border-top: 6px solid ${accent}; }
     h1 { margin: 0 0 8px; font-size: 22px; color: ${accent}; }
-    p { margin: 0 0 12px; line-height: 1.5; color: #36524B; }
-    .box { background: #F4FAF8; border-radius: 10px; padding: 14px; font-size: 14px; white-space: pre-line; }
-    .cta { display: inline-block; margin-top: 16px; background: #0D5C4A; color: #FFF; text-decoration: none; padding: 12px 18px; border-radius: 10px; font-weight: 700; }
+    p { margin: 0 0 12px; line-height: 1.5; color: #375246; }
+    .box { background: #F2FAF6; border-radius: 10px; padding: 14px; font-size: 14px; white-space: pre-line; }
+    .cta { display: inline-block; margin-top: 16px; background: #054A26; color: #FFF; text-decoration: none; padding: 12px 18px; border-radius: 10px; font-weight: 700; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>${params.title}</h1>
-    <p>${params.subtitle}</p>
-    ${params.details ? `<div class="box">${params.details}</div>` : ''}
-    ${params.ctaUrl && params.ctaLabel ? `<a class="cta" href="${params.ctaUrl}">${params.ctaLabel}</a>` : ''}
+    <h1>${safeTitle}</h1>
+    <p>${safeSubtitle}</p>
+    ${safeDetails ? `<div class="box">${safeDetails}</div>` : ''}
+    ${safeCtaUrl && safeCtaLabel ? `<a class="cta" href="${safeCtaUrl}">${safeCtaLabel}</a>` : ''}
   </div>
 </body>
 </html>`;
@@ -131,9 +154,15 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
   profileName?: string;
   messageId?: string;
   hasImage?: boolean;
+  hasAudio?: boolean;
+  location?: { lat: number; lng: number; name?: string; address?: string };
   rawMessage?: Record<string, unknown>;
 } {
-  // Format 1: Evolution API v2 (messages.upsert)
+  // Format 1: Evolution API v2 (only process messages.upsert when event field is present)
+  if (body?.event && String(body.event).toLowerCase() !== 'messages.upsert') {
+    return { ignore: true };
+  }
+
   if (body?.data?.key) {
     const key = body.data.key;
     if (key.fromMe) return { ignore: true };
@@ -149,6 +178,18 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
     }
     const msg = body.data.message || {};
     const hasImage = Boolean(msg.imageMessage);
+    const hasAudio = Boolean(msg.audioMessage);
+    const locMsg = msg.locationMessage;
+    const location =
+      locMsg && typeof locMsg.degreesLatitude === 'number' && typeof locMsg.degreesLongitude === 'number'
+        ? {
+            lat: locMsg.degreesLatitude,
+            lng: locMsg.degreesLongitude,
+            name: locMsg.name ? String(locMsg.name) : undefined,
+            address: locMsg.address ? String(locMsg.address) : undefined,
+          }
+        : undefined;
+
     const text = String(
       msg.conversation ||
         msg.extendedTextMessage?.text ||
@@ -156,7 +197,7 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
         msg.buttonsResponseMessage?.selectedDisplayText ||
         ''
     ).trim();
-    if ((!text && !hasImage) || (text && isAutomatedVerificationMessage(text))) {
+    if ((!text && !hasImage && !hasAudio && !location) || (text && isAutomatedVerificationMessage(text))) {
       return { ignore: true };
     }
 
@@ -173,7 +214,9 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
       profileName: body.data.pushName ? String(body.data.pushName) : undefined,
       messageId: String(key.id || ''),
       hasImage,
-      rawMessage: hasImage ? body.data : undefined,
+      hasAudio,
+      location,
+      rawMessage: hasImage || hasAudio ? body.data : undefined,
     };
   }
 
@@ -195,19 +238,36 @@ function parseWhatsAppWebhook(body: Record<string, any>): {
   return { ignore: true };
 }
 
+const htmlTemplateCache = new Map<string, string>();
+
+function readHtmlTemplate(filePath: string): string {
+  if (env.nodeEnv === 'production') {
+    const cached = htmlTemplateCache.get(filePath);
+    if (cached) return cached;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    htmlTemplateCache.set(filePath, raw);
+    return raw;
+  }
+  return fs.readFileSync(filePath, 'utf-8');
+}
+
 function resolveRequestBasePath(req: Request): string {
   if (req.baseUrl) {
     return normalizeBasePath(req.baseUrl);
   }
   const forwarded = req.header('x-forwarded-prefix');
   if (forwarded && /^\/[a-zA-Z0-9/_-]+$/.test(forwarded.trim())) {
-    return normalizeBasePath(forwarded);
+    const normalized = normalizeBasePath(forwarded);
+    // Só aceita x-forwarded-prefix se corresponder ao basePath configurado (evita spoofing)
+    if (!env.basePath || normalized === env.basePath) {
+      return normalized;
+    }
   }
   return '';
 }
 
 function sendFrontendHtml(res: Response, filePath: string, basePath: string): void {
-  let html = fs.readFileSync(filePath, 'utf-8');
+  let html = readHtmlTemplate(filePath);
   const injection = `<script>window.__ECOJATO_BASE__ = ${JSON.stringify(basePath)};</script>`;
   html = html.replace('</head>', `  ${injection}\n</head>`);
   if (basePath) {
@@ -227,15 +287,75 @@ function sendFrontendHtml(res: Response, filePath: string, basePath: string): vo
   res.type('html').send(html);
 }
 
+function getAllowedCorsOrigins(): Set<string> {
+  const allowed = new Set<string>(['http://localhost:3000', 'http://127.0.0.1:3000']);
+  try {
+    const parsed = new URL(env.baseUrl);
+    allowed.add(parsed.origin);
+  } catch {
+    // ignore
+  }
+  return allowed;
+}
+
 export function createApp(options?: { basePath?: string }): express.Express {
   const app = express();
   const configuredBasePath = normalizeBasePath(
     options?.basePath !== undefined ? options.basePath : env.basePath
   );
 
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(cors());
+
+  const allowedOrigins = getAllowedCorsOrigins();
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || env.demoMode || allowedOrigins.has(origin) || origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
+      credentials: false,
+    })
+  );
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
   app.use(express.json({ limit: '6mb' }));
+
+  const bookingCreateLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'booking-create',
+    message: 'Muitas tentativas de agendamento em sequência. Aguarde alguns minutos.',
+  });
+
+  const customerOtpReqLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 8,
+    keyPrefix: 'cust-otp-req',
+    message: 'Muitas solicitações de código. Aguarde alguns minutos.',
+  });
+
+  const customerOtpVerifyLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'cust-otp-verify',
+    message: 'Muitas tentativas de verificação. Aguarde alguns minutos.',
+  });
+
+  const couponValidateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 30,
+    keyPrefix: 'coupon-validate',
+  });
 
   const router = express.Router();
 
@@ -259,11 +379,22 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.get('/api/catalog', async (_req: Request, res: Response) => {
     try {
-      const [washers, settings] = await Promise.all([
+      const nowBelem = getBelemNow();
+      const [washers, settings, firstAvailable] = await Promise.all([
         sheetsService.getActiveLavadores(),
         sheetsService.getOperationalSettings(),
+        sheetsService.findFirstAvailableDate(nowBelem.isoDate, 14),
       ]);
-      const nowBelem = getBelemNow();
+      const primary = washers[0]
+        ? {
+            ID_Moto: washers[0].ID_Moto,
+            Nome: washers[0].Nome,
+            Sobrenome: washers[0].Sobrenome,
+            Moto_Modelo: washers[0].Moto_Modelo,
+            Cor: washers[0].Cor,
+            Foto_URL: washers[0].Foto_URL,
+          }
+        : null;
       res.json({
         demoMode: env.demoMode,
         todayBelem: nowBelem.isoDate,
@@ -271,8 +402,9 @@ export function createApp(options?: { basePath?: string }): express.Express {
         slots: STANDARD_SLOTS,
         baseServices: BASE_SERVICES,
         extraServices: EXTRA_SERVICES,
-        primaryWasher: washers[0] || null,
+        primaryWasher: primary,
         settings,
+        firstAvailable,
       });
     } catch (error) {
       res.status(500).json({
@@ -310,6 +442,16 @@ export function createApp(options?: { basePath?: string }): express.Express {
   router.get('/api/availability', async (req: Request, res: Response) => {
     try {
       const dateParam = String(req.query.date || 'hoje');
+      const autoNext = req.query.autoNext === '1' || req.query.autoNext === 'true';
+      if (autoNext) {
+        const result = await sheetsService.findFirstAvailableDate(dateParam, 14);
+        res.json({
+          ...result.availability,
+          autoSelectedDate: result.selectedDate,
+          checkedDays: result.checkedDays,
+        });
+        return;
+      }
       const availability = await sheetsService.consultarHorariosDisponiveis(dateParam);
       res.json(availability);
     } catch (error) {
@@ -319,7 +461,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
     }
   });
 
-  router.post('/api/coupons/validate', async (req: Request, res: Response) => {
+  router.post('/api/coupons/validate', couponValidateLimiter, async (req: Request, res: Response) => {
     try {
       const parsed = validateCouponSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -343,7 +485,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
   // Returning Customer Autofill (4-digit WhatsApp OTP & Signed Magic Link)
   // ===========================================================================
 
-  router.post('/api/customers/request-code', async (req: Request, res: Response) => {
+  router.post('/api/customers/request-code', customerOtpReqLimiter, async (req: Request, res: Response) => {
     try {
       const phone = String(req.body?.phone || '').trim();
       if (phone.replace(/\D/g, '').length < 8) {
@@ -393,7 +535,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
     }
   });
 
-  router.post('/api/customers/verify-code', async (req: Request, res: Response) => {
+  router.post('/api/customers/verify-code', customerOtpVerifyLimiter, async (req: Request, res: Response) => {
     try {
       const phone = String(req.body?.phone || '').trim();
       const code = String(req.body?.code || '').trim();
@@ -449,7 +591,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
   // Bookings & Pix Payment Polling
   // ===========================================================================
 
-  router.post('/api/bookings', async (req: Request, res: Response) => {
+  router.post('/api/bookings', bookingCreateLimiter, async (req: Request, res: Response) => {
     try {
       const parsed = createBookingSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -496,21 +638,63 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.get('/api/bookings/:osCode', async (req: Request, res: Response) => {
     try {
-      const osCode = String(req.params.osCode || '').trim();
-      const record = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      const osCode = String(req.params.osCode || '').trim().toUpperCase();
+      let record = await sheetsService.findAgendamentoByOsCode(osCode);
       if (!record) {
         res.status(404).json({ error: `Agendamento ${osCode} não encontrado.` });
         return;
       }
 
+      // Fallback ao vivo no Mercado Pago para não deixar o QR Code travado caso o webhook atrase
+      const payLower = record.Status_Pagamento.toLowerCase();
+      if (
+        payLower !== 'pago' &&
+        payLower !== 'approved' &&
+        !INACTIVE_BOOKING_STATUSES.has(record.Status_OS.toLowerCase()) &&
+        record.MP_Payment_ID &&
+        !mercadoPagoService.isDemo()
+      ) {
+        try {
+          const mp = await mercadoPagoService.getPaymentById(record.MP_Payment_ID);
+          if (mp && mp.status === 'approved') {
+            const expected = await sheetsService.getRemainingOsChargeAmount(record);
+            if (!mp.transactionAmount || mp.transactionAmount >= expected - 0.02) {
+              const confirmed = await confirmPaymentAndDispatch({
+                idOs: record.ID_OS,
+                mpPaymentId: mp.id,
+              });
+              record = confirmed.record;
+            }
+          }
+        } catch {
+          // ignore transient poll error
+        }
+      }
+
       const washer = await sheetsService.findLavadorByMotoId(record.Unidade_Moto);
       const cachedPix = mercadoPagoService.getCachedPix(record.ID_OS);
+      const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'Cliente';
 
+      // Blindagem de privacidade: NUNCA expõe Cliente_Whats, Endereco, Comissao_Lavador ou MP_Payment_ID em rota pública
       res.json({
         osCode: record.ID_OS,
         statusPagamento: record.Status_Pagamento,
         statusOs: record.Status_OS,
-        booking: record,
+        booking: {
+          ID_OS: record.ID_OS,
+          Data_Servico: record.Data_Servico,
+          Horario: record.Horario,
+          Cliente_Nome: firstName,
+          Veiculo: record.Veiculo,
+          Placa: record.Placa,
+          Servico: record.Servico,
+          Extras_Adicionais: record.Extras_Adicionais,
+          Valor_Total: record.Valor_Total,
+          Status_Pagamento: record.Status_Pagamento,
+          Status_OS: record.Status_OS,
+          Unidade_Moto: record.Unidade_Moto,
+          Cupom_Aplicado: record.Cupom_Aplicado,
+        },
         washer: {
           idMoto: washer.ID_Moto,
           nome: `${washer.Nome} ${washer.Sobrenome}`.trim(),
@@ -547,7 +731,7 @@ export function createApp(options?: { basePath?: string }): express.Express {
   router.get('/api/public/bookings/:osCode/payment', async (req: Request, res: Response) => {
     try {
       const osCode = String(req.params.osCode || '').trim().toUpperCase();
-      let record = await sheetsService.findAgendamentoByOsOrPhone(osCode);
+      let record = await sheetsService.findAgendamentoByOsCode(osCode);
       if (!record) {
         res.status(404).json({ error: `Ordem de Serviço ${osCode} não encontrada.` });
         return;
@@ -556,9 +740,13 @@ export function createApp(options?: { basePath?: string }): express.Express {
       const meta = await sheetsService.getOsPaymentMeta(record.ID_OS);
       const paymentMode = sheetsService.inferPaymentMode(record, meta);
       let payLower = record.Status_Pagamento.toLowerCase();
+      const osLower = record.Status_OS.toLowerCase();
+      const isInactive =
+        INACTIVE_BOOKING_STATUSES.has(osLower) || INACTIVE_BOOKING_STATUSES.has(payLower);
 
       // Verifica status ao vivo no Mercado Pago caso webhook tenha atrasado
       if (
+        !isInactive &&
         payLower !== 'pago' &&
         payLower !== 'approved' &&
         record.MP_Payment_ID &&
@@ -567,45 +755,38 @@ export function createApp(options?: { basePath?: string }): express.Express {
         try {
           const mp = await mercadoPagoService.getPaymentById(record.MP_Payment_ID);
           if (mp && mp.status === 'approved') {
-            const confirmed = await confirmPaymentAndDispatch({
-              idOs: record.ID_OS,
-              mpPaymentId: mp.id,
-            });
-            record = confirmed.record;
-            payLower = record.Status_Pagamento.toLowerCase();
+            const expected = await sheetsService.getRemainingOsChargeAmount(record);
+            if (!mp.transactionAmount || mp.transactionAmount >= expected - 0.02) {
+              const confirmed = await confirmPaymentAndDispatch({
+                idOs: record.ID_OS,
+                mpPaymentId: mp.id,
+              });
+              record = confirmed.record;
+              payLower = record.Status_Pagamento.toLowerCase();
+            }
           }
         } catch {
           // ignore transient poll error
         }
       }
 
-      let pixCopiaCola = meta?.pixCopiaCola || mercadoPagoService.getCachedPix(record.ID_OS)?.pixCopiaCola || '';
-      let qrCodeBase64 = meta?.qrCodeBase64 || mercadoPagoService.getCachedPix(record.ID_OS)?.qrCodeBase64 || '';
+      const cachedPix = mercadoPagoService.getCachedPix(record.ID_OS);
+      const metaValid = Boolean(meta?.pixCopiaCola && !isPixExpired(meta?.pixExpiresAt));
+      let pixCopiaCola = cachedPix?.pixCopiaCola || (metaValid ? meta?.pixCopiaCola || '' : '');
+      let qrCodeBase64 = cachedPix?.qrCodeBase64 || (metaValid ? meta?.qrCodeBase64 || '' : '');
+      const remainingAmount = await sheetsService.getRemainingOsChargeAmount(record);
 
-      // Se a OS ainda está em aberto e sem QR Code gerado, cria Pix oficial na hora
-      if (
-        payLower !== 'pago' &&
-        payLower !== 'approved' &&
-        record.Status_OS.toLowerCase() !== 'cancelado' &&
-        !pixCopiaCola
-      ) {
-        const freshPix = await mercadoPagoService.createPixPayment({
+      // Se a OS ainda está ativa, em aberto e sem Pix válido (ou Pix anterior expirou), gera um Pix oficial atualizado!
+      if (!isInactive && payLower !== 'pago' && payLower !== 'approved' && !pixCopiaCola) {
+        const charge = await generateOrSendBookingCharge({
           osCode: record.ID_OS,
-          amount: record.Valor_Total,
-          description: `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`,
-          payerName: record.Cliente_Nome,
+          trigger: 'manual',
+          skipWhatsApp: true,
         });
-        record = await sheetsService.updateAgendamento(record.ID_OS, {
-          MP_Payment_ID: freshPix.mpPaymentId,
-        });
-        pixCopiaCola = freshPix.pixCopiaCola;
-        qrCodeBase64 = freshPix.qrCodeBase64;
-        await sheetsService.setOsPaymentMeta(record.ID_OS, {
-          paymentMode,
-          paymentUrl: buildBookingPaymentUrl(record.ID_OS),
-          pixCopiaCola,
-          qrCodeBase64,
-        });
+        record = charge.record;
+        payLower = record.Status_Pagamento.toLowerCase();
+        pixCopiaCola = charge.pix?.pixCopiaCola || '';
+        qrCodeBase64 = charge.pix?.qrCodeBase64 || '';
       }
 
       const firstName = record.Cliente_Nome.trim().split(/\s+/)[0] || 'Cliente';
@@ -621,12 +802,12 @@ export function createApp(options?: { basePath?: string }): express.Express {
           extras: record.Extras_Adicionais || '',
           dataServico: record.Data_Servico,
           horario: record.Horario,
-          valorTotal: record.Valor_Total,
+          valorTotal: payLower === 'pago' || payLower === 'approved' ? record.Valor_Total : remainingAmount,
           statusPagamento: record.Status_Pagamento,
           statusOs: record.Status_OS,
           paymentMode,
-          pixCopiaCola,
-          qrCodeBase64,
+          pixCopiaCola: isInactive ? '' : pixCopiaCola,
+          qrCodeBase64: isInactive ? '' : qrCodeBase64,
         },
       });
     } catch (error) {
@@ -782,9 +963,10 @@ export function createApp(options?: { basePath?: string }): express.Express {
 
   router.post('/api/webhooks/mercadopago', async (req: Request, res: Response) => {
     try {
-      const dataId = String(
-        req.body?.data?.id || req.query['data.id'] || req.query.id || ''
-      ).trim();
+      const queryDataId = String(req.query['data.id'] || req.query.id || '').trim();
+      const bodyDataId = String(req.body?.data?.id || '').trim();
+      // MP v2 HMAC usa preferencialmente o query param data.id
+      const dataId = queryDataId || bodyDataId;
       const topic = String(
         req.body?.type || req.body?.topic || req.query.topic || req.query.type || ''
       ).toLowerCase();
@@ -834,6 +1016,16 @@ export function createApp(options?: { basePath?: string }): express.Express {
           : await sheetsService.findWasherExtraChargeByPaymentId(paymentInfo.id);
 
       if (matchedExtra) {
+        if (
+          paymentInfo.transactionAmount > 0 &&
+          paymentInfo.transactionAmount < matchedExtra.valorTotal - 0.02
+        ) {
+          console.error(
+            `[Webhook MercadoPago] Valor divergente no extra ${matchedExtra.id}: pago=${paymentInfo.transactionAmount}, esperado=${matchedExtra.valorTotal}`
+          );
+          res.status(200).json({ processed: false, reason: 'amount_mismatch' });
+          return;
+        }
         const extraDispatch = await confirmExtraPaymentAndDispatch({
           extraId: matchedExtra.id,
           mpPaymentId: paymentInfo.id,
@@ -847,6 +1039,20 @@ export function createApp(options?: { basePath?: string }): express.Express {
           commissionCredited: extraDispatch.extraCharge.comissaoLavador,
         });
         return;
+      }
+
+      const targetOs = extRef
+        ? await sheetsService.findAgendamentoByOsCode(extRef)
+        : (await sheetsService.listAgendamentos()).find((a) => a.MP_Payment_ID === paymentInfo.id) || null;
+      if (targetOs && paymentInfo.transactionAmount > 0) {
+        const expectedAmount = await sheetsService.getRemainingOsChargeAmount(targetOs);
+        if (paymentInfo.transactionAmount < expectedAmount - 0.02) {
+          console.error(
+            `[Webhook MercadoPago] Valor divergente na OS ${targetOs.ID_OS}: pago=${paymentInfo.transactionAmount}, esperado=${expectedAmount}`
+          );
+          res.status(200).json({ processed: false, reason: 'amount_mismatch' });
+          return;
+        }
       }
 
       const dispatch = await confirmPaymentAndDispatch({
@@ -873,12 +1079,46 @@ export function createApp(options?: { basePath?: string }): express.Express {
   // Webhook: WhatsApp (Evolution API / Z-API) -> Canal do Lavador OU Agente IA Cliente
   // ===========================================================================
 
+  const customerDebounceBuffers = new Map<
+    string,
+    { texts: string[]; profileName?: string; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  const processCustomerMessageAndReply = async (params: {
+    phone: string;
+    text: string;
+    profileName?: string;
+  }) => {
+    void notificationService.sendWhatsAppPresence(params.phone, 'composing', 4500);
+    let reply;
+    try {
+      reply = await whatsappAgentService.handleIncomingMessage({
+        phone: params.phone,
+        text: params.text,
+        profileName: params.profileName,
+      });
+    } catch (agentErr) {
+      void notificationService.sendWhatsAppPresence(params.phone, 'paused', 100);
+      throw agentErr;
+    }
+
+    await notificationService.sendWhatsAppBubbles(params.phone, reply.bubbles);
+    if (reply.isolatedPixCode) {
+      await notificationService.sendWhatsAppText(params.phone, reply.isolatedPixCode, {
+        typingDelayMs: 900,
+      });
+    }
+    return reply;
+  };
+
   router.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
     try {
       if (env.whatsapp.webhookSecret) {
         const receivedSecret =
           req.header('x-webhook-secret') || String(req.query.secret || '');
-        if (receivedSecret !== env.whatsapp.webhookSecret) {
+        const a = Buffer.from(receivedSecret, 'utf8');
+        const b = Buffer.from(env.whatsapp.webhookSecret, 'utf8');
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
           res.status(401).json({ error: 'Webhook secret inválido.' });
           return;
         }
@@ -898,14 +1138,26 @@ export function createApp(options?: { basePath?: string }): express.Express {
       // 1. Verifica primeiro se quem enviou a mensagem é um LAVADOR ATIVO cadastrado
       const matchedWasher = await sheetsService.findLavadorByPhone(parsed.phone);
       if (matchedWasher) {
-        void notificationService.sendWhatsAppPresence(parsed.phone, 'composing', 3000);
-        const washerReply = await handleWasherIncomingWhatsApp({
-          washer: matchedWasher,
-          text: parsed.text || '',
-          hasImage: parsed.hasImage,
-          rawMessage: parsed.rawMessage,
-        });
-        await notificationService.sendWhatsAppBubbles(parsed.phone, washerReply.bubbles);
+        const runWasher = async () => {
+          void notificationService.sendWhatsAppPresence(parsed.phone!, 'composing', 3000);
+          const washerReply = await handleWasherIncomingWhatsApp({
+            washer: matchedWasher,
+            text: parsed.text || '',
+            hasImage: parsed.hasImage,
+            rawMessage: parsed.rawMessage,
+          });
+          await notificationService.sendWhatsAppBubbles(parsed.phone!, washerReply.bubbles);
+          return washerReply;
+        };
+
+        // Em produção com Evolution API, responde 200 imediatamente para evitar timeout/reenvio
+        if (!env.demoMode && env.whatsapp.provider === 'evolution') {
+          res.status(200).json({ ok: true, mode: 'washer', queued: true, idMoto: matchedWasher.ID_Moto });
+          void runWasher().catch((err) => console.error('[Webhook WhatsApp Washer Async] Erro:', err));
+          return;
+        }
+
+        const washerReply = await runWasher();
         res.status(200).json({
           ok: true,
           mode: 'washer',
@@ -916,37 +1168,105 @@ export function createApp(options?: { basePath?: string }): express.Express {
         return;
       }
 
-      // Se for cliente enviando mídia sem texto, ignorar silenciosamente
-      if (!parsed.text) {
+      // 2. Normaliza entrada do CLIENTE (texto, áudio transcrito via Gemini, pin de localização ou imagem)
+      const resolveCustomerText = async (): Promise<{ text: string; directReply?: string }> => {
+        if (parsed.text) {
+          return { text: parsed.text };
+        }
+        if (parsed.location) {
+          const parts = [
+            parsed.location.name,
+            parsed.location.address,
+            `(${parsed.location.lat.toFixed(5)}, ${parsed.location.lng.toFixed(5)})`,
+          ].filter(Boolean);
+          return { text: `Enviei minha localização no WhatsApp: ${parts.join(' — ')}` };
+        }
+        if (parsed.hasAudio && parsed.rawMessage) {
+          const audioMedia = await notificationService.downloadWhatsAppMediaBase64(parsed.rawMessage);
+          if (audioMedia) {
+            const transcript = await whatsappAgentService.transcribeAudioWithGemini(
+              audioMedia.buffer,
+              audioMedia.mimeType
+            );
+            if (transcript) {
+              return { text: transcript };
+            }
+          }
+          return {
+            text: '',
+            directReply:
+              'Recebi seu áudio! 🎙️ Por enquanto consigo te atender ainda mais rápido por mensagem de texto — pode escrever rapidinho o modelo do carro, bairro e dia que você prefere? 😊',
+          };
+        }
+        if (parsed.hasImage) {
+          return {
+            text: '',
+            directReply:
+              'Recebi sua imagem! 📸 Se for comprovante de Pix, fique tranquilo(a) que nosso sistema confirma automaticamente assim que o Mercado Pago compensa (em poucos segundos). Se precisar de alguma ajuda, pode me escrever por aqui! 💚',
+          };
+        }
+        return { text: '' };
+      };
+
+      // Em produção com Evolution API: ACK 200 rápido + debounce de 3s para agrupar mensagens picadas!
+      if (!env.demoMode && env.whatsapp.provider === 'evolution') {
+        res.status(200).json({ ok: true, mode: 'customer', queued: true });
+        void (async () => {
+          try {
+            const resolved = await resolveCustomerText();
+            if (resolved.directReply) {
+              await notificationService.sendWhatsAppText(parsed.phone!, resolved.directReply);
+              return;
+            }
+            if (!resolved.text) return;
+
+            const phoneKey = parsed.phone!;
+            void notificationService.sendWhatsAppPresence(phoneKey, 'composing', 4500);
+            const existingBuf = customerDebounceBuffers.get(phoneKey);
+            if (existingBuf) {
+              clearTimeout(existingBuf.timer);
+              existingBuf.texts.push(resolved.text);
+              if (parsed.profileName) existingBuf.profileName = parsed.profileName;
+            }
+            const buf = existingBuf || {
+              texts: [resolved.text],
+              profileName: parsed.profileName,
+              timer: setTimeout(() => {}, 0),
+            };
+            buf.timer = setTimeout(() => {
+              customerDebounceBuffers.delete(phoneKey);
+              const combinedText = buf.texts.join('\n');
+              void processCustomerMessageAndReply({
+                phone: phoneKey,
+                text: combinedText,
+                profileName: buf.profileName,
+              }).catch((err) => console.error('[Webhook WhatsApp Customer Async] Erro:', err));
+            }, 3000);
+            customerDebounceBuffers.set(phoneKey, buf);
+          } catch (err) {
+            console.error('[Webhook WhatsApp Async Prep] Erro:', err);
+          }
+        })();
+        return;
+      }
+
+      // Modo Demo / Testes: execução síncrona determinística
+      const resolved = await resolveCustomerText();
+      if (resolved.directReply) {
+        await notificationService.sendWhatsAppText(parsed.phone, resolved.directReply);
+        res.status(200).json({ ok: true, mode: 'customer_media_ack', bubblesSent: 1 });
+        return;
+      }
+      if (!resolved.text) {
         res.status(200).json({ ignored: true });
         return;
       }
 
-      // 2. Fluxo normal de atendimento consultivo ao CLIENTE
-      // Mostra "digitando..." imediatamente no WhatsApp do cliente enquanto a IA processa
-      void notificationService.sendWhatsAppPresence(parsed.phone, 'composing', 4500);
-
-      let reply;
-      try {
-        reply = await whatsappAgentService.handleIncomingMessage({
-          phone: parsed.phone,
-          text: parsed.text,
-          profileName: parsed.profileName,
-        });
-      } catch (agentErr) {
-        void notificationService.sendWhatsAppPresence(parsed.phone, 'paused', 100);
-        throw agentErr;
-      }
-
-      // 1. Envia as bolhas humanizadas com "digitando..." proporcional ao tamanho do texto
-      await notificationService.sendWhatsAppBubbles(parsed.phone, reply.bubbles);
-
-      // 2. Se gerou Pix, envia o código Pix Copia e Cola em uma mensagem ISOLADA
-      if (reply.isolatedPixCode) {
-        await notificationService.sendWhatsAppText(parsed.phone, reply.isolatedPixCode, {
-          typingDelayMs: 900,
-        });
-      }
+      const reply = await processCustomerMessageAndReply({
+        phone: parsed.phone,
+        text: resolved.text,
+        profileName: parsed.profileName,
+      });
 
       res.status(200).json({
         ok: true,
@@ -1078,7 +1398,28 @@ export function createApp(options?: { basePath?: string }): express.Express {
   // ===========================================================================
 
   const frontendDir = path.resolve(__dirname, '../../frontend');
-  router.use(express.static(frontendDir, { index: false }));
+
+  // Impede servir *.html crus pelo express.static (forçando a injeção de BASE_PATH /ecojato)
+  router.get(/^\/(index|admin|lavador|pagar-os|pagar-extra)\.html$/i, (req: Request, res: Response) => {
+    const base = resolveRequestBasePath(req);
+    const name = req.path.replace(/^\/|\.html$/gi, '').toLowerCase();
+    if (name === 'admin') {
+      res.redirect(301, `${base}/admin`);
+      return;
+    }
+    if (name === 'lavador') {
+      res.redirect(301, `${base}/lavador`);
+      return;
+    }
+    res.redirect(301, `${base}/`);
+  });
+
+  router.use(
+    express.static(frontendDir, {
+      index: false,
+      extensions: [],
+    })
+  );
 
   router.get(['/admin', '/admin/*'], (req: Request, res: Response) => {
     sendFrontendHtml(res, path.join(frontendDir, 'admin.html'), resolveRequestBasePath(req));
@@ -1099,6 +1440,11 @@ export function createApp(options?: { basePath?: string }): express.Express {
   router.get('*', (req: Request, res: Response) => {
     if (req.path.startsWith('/api/')) {
       res.status(404).json({ error: 'Endpoint não encontrado.' });
+      return;
+    }
+    // Arquivos estáticos ausentes (.map, .js, .css, imagens, fontes) devem retornar 404, nunca HTML 200
+    if (/\.(map|js|css|png|jpg|jpeg|webp|svg|ico|json|woff2?|ttf)$/i.test(req.path)) {
+      res.status(404).end();
       return;
     }
     sendFrontendHtml(res, path.join(frontendDir, 'index.html'), resolveRequestBasePath(req));

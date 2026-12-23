@@ -17,6 +17,8 @@ import {
 } from '../utils/adminAuth.js';
 import { buildWasherActionLinks } from '../utils/actionLinks.js';
 import { getBelemNow, normalizeDateToISO } from '../utils/dateNormalizer.js';
+import { getBillingCycleKeyForDate } from '../utils/billingCycle.js';
+import { createRateLimiter } from '../utils/rateLimiter.js';
 import { REQUIRED_PHOTOS_PER_STAGE, sheetsService } from '../services/sheetsService.js';
 import { mercadoPagoService } from '../services/mercadopago.js';
 import { calendarService } from '../services/calendarService.js';
@@ -28,6 +30,13 @@ import {
   generateOrSendBookingCharge,
   handleWasherOperationalAction,
 } from '../services/bookingOrchestrator.js';
+
+const adminLoginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'admin-login',
+  message: 'Muitas tentativas de login. Aguarde 15 minutos e tente novamente.',
+});
 
 const loginSchema = z.object({
   password: z.string().min(1, 'Informe a senha administrativa.'),
@@ -129,7 +138,7 @@ export function createAdminRouter(): Router {
     });
   });
 
-  router.post('/login', (req: Request, res: Response) => {
+  router.post('/login', adminLoginLimiter, (req: Request, res: Response) => {
     if (!env.admin.allowPasswordLogin) {
       res.status(403).json({
         error: 'O login por senha está desativado. Utilize o botão "Entrar com Google".',
@@ -158,7 +167,7 @@ export function createAdminRouter(): Router {
     });
   });
 
-  router.post('/login/google', async (req: Request, res: Response) => {
+  router.post('/login/google', adminLoginLimiter, async (req: Request, res: Response) => {
     const parsed = googleLoginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Credencial Google inválida.' });
@@ -281,6 +290,7 @@ export function createAdminRouter(): Router {
   router.get('/bookings', async (req: Request, res: Response) => {
     try {
       const statusFilter = String(req.query.status || '').trim().toLowerCase();
+      const paymentFilter = String(req.query.payment || '').trim().toLowerCase();
       const dateFilter = String(req.query.date || '').trim();
       const monthFilter = String(req.query.month || '').trim();
       const washerFilter = String(req.query.washer || '').trim().toUpperCase();
@@ -299,6 +309,22 @@ export function createAdminRouter(): Router {
           if (statusFilter && statusFilter !== 'todos') {
             if (item.Status_OS.toLowerCase() !== statusFilter) return false;
           }
+          if (paymentFilter && paymentFilter !== 'todos') {
+            const payLower = item.Status_Pagamento.toLowerCase();
+            if (paymentFilter === 'pendente_geral') {
+              const isUnpaid =
+                payLower === 'aguardando_pagamento' ||
+                payLower === 'pendente_no_local' ||
+                payLower === 'pos_pago_pendente';
+              if (!isUnpaid || INACTIVE_BOOKING_STATUSES.has(item.Status_OS.toLowerCase())) {
+                return false;
+              }
+            } else if (paymentFilter === 'pago') {
+              if (payLower !== 'pago' && payLower !== 'approved') return false;
+            } else if (payLower !== paymentFilter) {
+              return false;
+            }
+          }
           if (dateFilter) {
             try {
               const iso = normalizeDateToISO(dateFilter);
@@ -308,7 +334,9 @@ export function createAdminRouter(): Router {
             }
           }
           if (monthFilter && /^\d{4}-\d{2}$/.test(monthFilter)) {
-            if (!item.Data_Servico.startsWith(monthFilter)) return false;
+            if (!item.Data_Servico || getBillingCycleKeyForDate(item.Data_Servico) !== monthFilter) {
+              return false;
+            }
           }
           if (washerFilter && washerFilter !== 'TODOS') {
             if (item.Unidade_Moto.toUpperCase() !== washerFilter) return false;
@@ -835,6 +863,20 @@ export function createAdminRouter(): Router {
       notifications: notificationService.getOutboxLog().slice(-40).reverse(),
       calendarEvents: calendarService.getDemoEventsLog().slice(-30).reverse(),
     });
+  });
+
+  router.get('/backup', (_req: Request, res: Response) => {
+    try {
+      const snapshot = sheetsService.getDatabaseBackupPayload();
+      const filename = `ecojato-backup-${getBelemNow().isoDate}.json`;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(JSON.stringify(snapshot, null, 2));
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Falha ao gerar backup do banco.',
+      });
+    }
   });
 
   return router;

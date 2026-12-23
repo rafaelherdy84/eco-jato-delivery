@@ -6,6 +6,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/server.js';
 import { sheetsService } from '../src/services/sheetsService.js';
+import { addDaysToIsoDate, getBelemNow } from '../src/utils/dateNormalizer.js';
+import { getBillingCycleKeyForDate } from '../src/utils/billingCycle.js';
 
 test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lavadores (Capacidade) + Agendamentos + Expiração Pix + CRM', async () => {
   const prevDbPath = sheetsService.getDemoDbPath();
@@ -66,8 +68,9 @@ test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lava
       Authorization: `Bearer ${token}`,
     };
 
-    // 4. Granular slot-level blocking (15:00 only on 2026-12-20)
-    const testDate = '2026-12-20';
+    // 4. Granular slot-level blocking (15:00 only on a future date)
+    const testDate = addDaysToIsoDate(getBelemNow().isoDate, 3);
+    const testCycleMonth = getBillingCycleKeyForDate(testDate);
     const blockCreateRes = await fetch(`${base}/api/admin/blocks`, {
       method: 'POST',
       headers: authHeaders,
@@ -233,7 +236,7 @@ test('Dashboard Gerencial (/admin): Auth + Bloqueio por Horário + Cupons + Lava
     assert.ok(expireData.expiredOsCodes.includes(b2.osCode));
 
     // 9. Dashboard analytics & CRM reflects Lucas Ferreira's confirmed wash (110 + 40 = 150) + Magic Link & 4-digit OTP autofill
-    const dashRes = await fetch(`${base}/api/admin/dashboard?month=2026-12`, {
+    const dashRes = await fetch(`${base}/api/admin/dashboard?month=${encodeURIComponent(testCycleMonth)}`, {
       headers: authHeaders,
     });
     assert.equal(dashRes.status, 200);

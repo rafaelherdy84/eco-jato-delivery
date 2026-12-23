@@ -10,6 +10,7 @@ import {
   formatISOToBR,
   getBelemNow,
   normalizePhoneBR,
+  phonesMatchBR,
 } from '../utils/dateNormalizer.js';
 import {
   sheetsService,
@@ -460,9 +461,10 @@ export class WhatsAppAgentService {
                 ? 'antes_servico'
                 : 'antecipado';
 
+        // Blindagem: vincula SEMPRE ao telefone verificado do remetente (evita burla de pós-pago e spam para terceiros)
         const booking = await createBookingWithPix({
           clienteNome: String(dados.nome || ''),
-          clienteWhats: String(dados.whatsapp || customerPhone),
+          clienteWhats: customerPhone,
           endereco: String(dados.endereco || ''),
           veiculo: String(dados.veiculo || ''),
           placa: String(dados.placa || ''),
@@ -508,14 +510,16 @@ export class WhatsAppAgentService {
       }
 
       if (name === 'consultar_status_pedido') {
-        const query = String(args.os_code_ou_telefone || customerPhone);
+        const query = String(args.os_code_ou_telefone || customerPhone).trim();
         const record = await sheetsService.findAgendamentoByOsOrPhone(query);
-        if (!record) {
+        // Blindagem de privacidade: cliente só pode consultar pedidos vinculados ao seu próprio WhatsApp
+        if (!record || !phonesMatchBR(record.Cliente_Whats, customerPhone)) {
           return {
             responsePayload: {
               ok: true,
               encontrado: false,
-              mensagem: 'Nenhum agendamento encontrado para esse código de OS ou telefone.',
+              mensagem:
+                'Nenhum agendamento vinculado ao seu WhatsApp foi encontrado para esse código.',
             },
           };
         }
@@ -565,6 +569,62 @@ export class WhatsAppAgentService {
     }
   }
 
+  /**
+   * Trims Gemini conversation history strictly on a plain-text user turn boundary
+   * so we never split a model functionCall from its user functionResponse.
+   */
+  private trimSessionHistory(history: Content[]): Content[] {
+    if (history.length <= MAX_HISTORY_MESSAGES) return history;
+    let startIdx = history.length - MAX_HISTORY_MESSAGES;
+    while (startIdx < history.length) {
+      const turn = history[startIdx];
+      const hasFnResp = Array.isArray(turn?.parts) && turn.parts.some((p: any) => Boolean(p?.functionResponse));
+      if (turn?.role === 'user' && !hasFnResp) {
+        break;
+      }
+      startIdx += 1;
+    }
+    return startIdx < history.length ? history.slice(startIdx) : [];
+  }
+
+  /**
+   * Transcreve áudio enviado pelo cliente no WhatsApp usando o Gemini multimodal.
+   */
+  public async transcribeAudioWithGemini(buffer: Buffer, mimeType: string): Promise<string | null> {
+    const ai = this.getAiClient();
+    if (!ai || !buffer || buffer.length === 0 || buffer.length > 8 * 1024 * 1024) {
+      return null;
+    }
+    try {
+      const safeMime = mimeType.split(';')[0].trim() || 'audio/ogg';
+      const response = await ai.models.generateContent({
+        model: env.gemini.model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Transcreva fielmente em português do Brasil o áudio enviado por um cliente interessado em lavagem automotiva. Retorne APENAS o texto transcrito, sem comentários extras.',
+              },
+              {
+                inlineData: {
+                  mimeType: safeMime,
+                  data: buffer.toString('base64'),
+                },
+              },
+            ],
+          },
+        ],
+        config: { temperature: 0.1 },
+      });
+      const text = (response.text || '').trim();
+      return text.length > 0 ? text : null;
+    } catch (err) {
+      console.warn('[WhatsAppAgent] Falha ao transcrever áudio com Gemini:', err);
+      return null;
+    }
+  }
+
   public async handleIncomingMessage(params: {
     phone: string;
     text: string;
@@ -579,14 +639,13 @@ export class WhatsAppAgentService {
         return this.handleOfflineDemoFallback(session, params.text);
       }
 
+      session.history = this.trimSessionHistory(session.history);
+      const historySnapshotLen = session.history.length;
+
       session.history.push({
         role: 'user',
         parts: [{ text: params.text.trim() }],
       });
-
-      if (session.history.length > MAX_HISTORY_MESSAGES) {
-        session.history = session.history.slice(-MAX_HISTORY_MESSAGES);
-      }
 
       const [upcomingAvailability, customerProfile, settings, isNewCustomer] = await Promise.all([
         sheetsService.consultarProximosDiasDisponiveis(10).catch(() => []),
@@ -609,60 +668,68 @@ export class WhatsAppAgentService {
       let osCode: string | undefined;
       let finalText = '';
 
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const response = await ai.models.generateContent({
-          model: env.gemini.model,
-          contents: session.history,
-          config: {
-            systemInstruction,
-            temperature: 0.3,
-            tools: [{ functionDeclarations: AGENT_TOOLS }],
-          },
-        });
+      try {
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          const response = await ai.models.generateContent({
+            model: env.gemini.model,
+            contents: session.history,
+            config: {
+              systemInstruction,
+              temperature: 0.3,
+              tools: [{ functionDeclarations: AGENT_TOOLS }],
+            },
+          });
 
-        const candidateContent = response.candidates?.[0]?.content;
-        if (candidateContent) {
-          session.history.push(candidateContent);
-        }
-
-        const functionCalls = response.functionCalls;
-        if (functionCalls && functionCalls.length > 0) {
-          const functionResponseParts = [];
-
-          for (const call of functionCalls) {
-            const fnName = call.name || '';
-            toolCallsExecuted.push(fnName);
-            const execResult = await this.executeToolCall(
-              fnName,
-              (call.args as Record<string, any>) || {},
-              normalizedPhone
-            );
-
-            if (execResult.isolatedPixCode) {
-              isolatedPixCode = execResult.isolatedPixCode;
-            }
-            if (execResult.osCode) {
-              osCode = execResult.osCode;
-            }
-
-            functionResponseParts.push({
-              functionResponse: {
-                name: fnName,
-                response: execResult.responsePayload,
-              },
-            });
+          const candidateContent = response.candidates?.[0]?.content;
+          if (candidateContent) {
+            session.history.push(candidateContent);
           }
 
-          session.history.push({
-            role: 'user',
-            parts: functionResponseParts,
-          });
-          continue;
-        }
+          const functionCalls = response.functionCalls;
+          if (functionCalls && functionCalls.length > 0) {
+            const functionResponseParts = [];
 
-        finalText = (response.text || '').trim();
-        break;
+            for (const call of functionCalls) {
+              const fnName = call.name || '';
+              toolCallsExecuted.push(fnName);
+              const execResult = await this.executeToolCall(
+                fnName,
+                (call.args as Record<string, any>) || {},
+                normalizedPhone
+              );
+
+              if (execResult.isolatedPixCode) {
+                isolatedPixCode = execResult.isolatedPixCode;
+              }
+              if (execResult.osCode) {
+                osCode = execResult.osCode;
+              }
+
+              functionResponseParts.push({
+                functionResponse: {
+                  name: fnName,
+                  response: execResult.responsePayload,
+                },
+              });
+            }
+
+            session.history.push({
+              role: 'user',
+              parts: functionResponseParts,
+            });
+            continue;
+          }
+
+          finalText = (response.text || '').trim();
+          break;
+        }
+      } catch (err) {
+        // Rollback atômico do turno para nunca corromper o histórico do Gemini por 12h
+        session.history.length = historySnapshotLen;
+        throw err;
       }
+
+      session.history = this.trimSessionHistory(session.history);
 
       if (!finalText) {
         finalText =
@@ -712,7 +779,7 @@ export class WhatsAppAgentService {
       const record = await sheetsService.findAgendamentoByOsOrPhone(
         osMatch ? osMatch[0] : session.phone
       );
-      if (!record) {
+      if (!record || !phonesMatchBR(record.Cliente_Whats, session.phone)) {
         return {
           bubbles: [
             `Consultei aqui no sistema${greetingName}, mas ainda não encontrei nenhum pedido vinculado ao seu número ou código informado.`,

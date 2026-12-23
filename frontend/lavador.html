@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#054A26" />
   <title>Painel do Lavador — Eco Jato Delivery</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png" />
@@ -281,8 +281,8 @@
     </div>
   </div>
 
-  <!-- HIDDEN FILE INPUT FOR CAMERA/GALLERY -->
-  <input type="file" id="photo-file-input" accept="image/*" capture="environment" class="hidden" />
+  <!-- HIDDEN FILE INPUT FOR CAMERA/GALLERY (suporta seleção múltipla) -->
+  <input type="file" id="photo-file-input" accept="image/*" multiple class="hidden" />
 
   <!-- TOAST -->
   <div id="washer-toast-container" class="toast-container" aria-live="polite"></div>

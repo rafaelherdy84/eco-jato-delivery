@@ -740,11 +740,11 @@
     els.pixWasherMoto.textContent = `${data.washer.motoModelo} ${data.washer.cor} • ${data.washer.placa}`;
 
     els.pixBookingRecap.innerHTML = `
-      <div><strong>📅 Data:</strong> ${formatIsoToBr(data.booking.Data_Servico)} às ${data.booking.Horario}</div>
-      <div><strong>🚗 Veículo:</strong> ${data.booking.Veiculo} (${data.booking.Placa})</div>
-      <div><strong>🧼 Serviço:</strong> ${data.booking.Servico}</div>
-      ${data.booking.Extras_Adicionais ? `<div><strong>✨ Extras:</strong> ${data.booking.Extras_Adicionais}</div>` : ''}
-      <div><strong>📍 Endereço:</strong> ${data.booking.Endereco}</div>
+      <div><strong>📅 Data:</strong> ${escapeHtml(formatIsoToBr(data.booking.Data_Servico))} às ${escapeHtml(data.booking.Horario)}</div>
+      <div><strong>🚗 Veículo:</strong> ${escapeHtml(data.booking.Veiculo)} (${escapeHtml(data.booking.Placa)})</div>
+      <div><strong>🧼 Serviço:</strong> ${escapeHtml(data.booking.Servico)}</div>
+      ${data.booking.Extras_Adicionais ? `<div><strong>✨ Extras:</strong> ${escapeHtml(data.booking.Extras_Adicionais)}</div>` : ''}
+      ${data.booking.Endereco ? `<div><strong>📍 Endereço:</strong> ${escapeHtml(data.booking.Endereco)}</div>` : ''}
     `;
 
     if (data.pix.isDemo || state.demoMode) {
@@ -767,13 +767,25 @@
   function startPaymentPolling(osCode) {
     stopPaymentPolling();
     state.pollTimer = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const res = await fetch(`${API_BASE}/api/bookings/${encodeURIComponent(osCode)}`);
+        if (res.status === 404) {
+          stopPaymentPolling();
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
+        const stOs = String(data.statusOs || '').toLowerCase();
+        const stPay = String(data.statusPagamento || '').toLowerCase();
+        if (stOs === 'cancelado' || stOs === 'expirado' || stPay === 'cancelado' || stPay === 'expirado') {
+          stopPaymentPolling();
+          return;
+        }
         if (
-          data.statusPagamento === 'pago' ||
-          ['confirmado', 'em_deslocamento', 'concluido'].includes(data.statusOs)
+          stPay === 'pago' ||
+          stPay === 'approved' ||
+          ['confirmado', 'em_deslocamento', 'concluido'].includes(stOs)
         ) {
           stopPaymentPolling();
           openConfirmedScreen(data);
@@ -893,7 +905,12 @@
   // =========================================================================
 
   els.clienteWhats.addEventListener('input', (e) => {
-    let digits = e.target.value.replace(/\D/g, '').slice(0, 11);
+    let digits = e.target.value.replace(/\D/g, '');
+    // Remove código do país +55 quando o número é colado ou preenchido automaticamente pelo navegador
+    if (digits.length >= 12 && digits.startsWith('55')) {
+      digits = digits.slice(2);
+    }
+    digits = digits.slice(0, 11);
     if (digits.length > 6) {
       digits = `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
     } else if (digits.length > 2) {
@@ -1100,6 +1117,9 @@
     els.returningBanner.classList.remove('hidden');
     els.customerLookupBox.classList.add('hidden');
     renderSavedVehicles(saved);
+    if (saved.clienteWhats && saved.clienteWhats.replace(/\D/g, '').length >= 10) {
+      void checkCustomerPostpaidEligibility(saved.clienteWhats);
+    }
   }
 
   function clearSavedCustomerProfile() {
@@ -1118,6 +1138,9 @@
     els.customerLookupBox.classList.remove('hidden');
     els.lookupPanel.classList.add('hidden');
     els.lookupFeedback.classList.add('hidden');
+    state.postpaidEligible = Boolean(state.settings.allowPostpaidForNewCustomers);
+    if (els.postpaidEligibilityNote) els.postpaidEligibilityNote.classList.add('hidden');
+    renderPaymentModes();
     els.clienteNome.focus();
   }
 
@@ -1317,11 +1340,16 @@
       renderBaseServices();
       renderExtras();
 
-      // Auto-select the first available date within the next 7 days
-      await selectDate(state.todayBelem);
-      for (let offset = 1; offset <= 7; offset += 1) {
-        if (state.availability && state.availability.availableSlots.length > 0) break;
-        await selectDate(addDaysIso(state.todayBelem, offset));
+      // Usa firstAvailable já calculado no backend em 1 única requisição (elimina cascata de até 8 chamadas!)
+      if (catalog.firstAvailable && catalog.firstAvailable.availability) {
+        state.selectedDate = catalog.firstAvailable.selectedDate;
+        state.selectedSlot = '';
+        state.availability = catalog.firstAvailable.availability;
+        els.serviceDateInput.value = state.selectedDate;
+        renderQuickDates();
+        renderSlots(state.availability);
+      } else {
+        await selectDate(state.todayBelem);
       }
 
       await tryRestoreCustomerProfile();
