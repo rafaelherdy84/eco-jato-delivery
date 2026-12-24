@@ -60,6 +60,14 @@ export class CalendarService {
     const summary = `🚗 Eco Jato [${record.ID_OS}] - ${record.Cliente_Nome} (${record.Veiculo})`;
     const washerFullName = `${washer.Nome} ${washer.Sobrenome}`.trim();
 
+    const payLower = String(record.Status_Pagamento || '').toLowerCase();
+    const paymentLine =
+      payLower === 'pago' || payLower === 'approved'
+        ? `Valor Total Pago (Pix): ${formatBRL(record.Valor_Total)}`
+        : payLower === 'pos_pago_pendente'
+          ? `Valor (Pós-pago 1ª lavagem): ${formatBRL(record.Valor_Total)} — Pix oficial após concluir`
+          : `Valor (Pix antes de iniciar): ${formatBRL(record.Valor_Total)} — cobrança automática ao sair/chegar`;
+
     const descriptionLines = [
       `=== ECO JATO DELIVERY — ORDEM DE SERVIÇO ===`,
       `OS: ${record.ID_OS}`,
@@ -75,7 +83,7 @@ export class CalendarService {
       `Serviço Base: ${record.Servico}`,
       `Extras Adicionais: ${record.Extras_Adicionais || 'Nenhum'}`,
       `Cupom Aplicado: ${record.Cupom_Aplicado || 'Nenhum'}`,
-      `Valor Total Pago (Pix): ${formatBRL(record.Valor_Total)}`,
+      paymentLine,
       ``,
       `🛵 UNIDADE & REMUNERAÇÃO`,
       `Lavador: ${washerFullName} (${washer.ID_Moto} - ${washer.Moto_Modelo} ${washer.Cor})`,

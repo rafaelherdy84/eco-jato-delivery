@@ -68,7 +68,8 @@ export function buildBookingPaymentUrl(osCode: string): string {
 
 export async function createBookingWithPix(
   input: CreateBookingInput,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  options?: { skipPixAndSideEffects?: boolean }
 ): Promise<CreateBookingWithPixResult> {
   const { record, preview, reusedExisting } = await sheetsService.createAgendamento(
     input,
@@ -82,14 +83,33 @@ export async function createBookingWithPix(
   let pix: PixPaymentResult | null = null;
   let updatedRecord = record;
 
-  if (paymentMode === 'antecipado') {
-    pix = mercadoPagoService.getCachedPix(record.ID_OS) || null;
+  if (options?.skipPixAndSideEffects) {
+    await sheetsService.setOsPaymentMeta(updatedRecord.ID_OS, {
+      paymentMode,
+      paymentUrl,
+    });
+  } else if (paymentMode === 'antecipado') {
+    const chargeAmount = await sheetsService.getRemainingOsChargeAmount(record);
+    const cachedCandidate = mercadoPagoService.getCachedPix(record.ID_OS) || null;
+    if (
+      cachedCandidate &&
+      (!cachedCandidate.amount || Math.abs(cachedCandidate.amount - chargeAmount) < 0.01)
+    ) {
+      pix = cachedCandidate;
+    }
     const nextAttempt = (meta?.pixAttempt || 0) + 1;
 
-    if (!pix && meta?.pixCopiaCola && record.MP_Payment_ID && !isPixExpired(meta.pixExpiresAt)) {
+    if (
+      !pix &&
+      meta?.pixCopiaCola &&
+      record.MP_Payment_ID &&
+      !isPixExpired(meta.pixExpiresAt) &&
+      (!meta.pixAmount || Math.abs(meta.pixAmount - chargeAmount) < 0.01)
+    ) {
       pix = {
         mpPaymentId: record.MP_Payment_ID,
         status: 'pending',
+        amount: chargeAmount,
         pixCopiaCola: meta.pixCopiaCola,
         qrCodeBase64: meta.qrCodeBase64 || '',
         expiresAt: meta.pixExpiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
@@ -102,11 +122,14 @@ export async function createBookingWithPix(
       if (
         existingPayment?.status === 'pending' &&
         existingPayment.pixCopiaCola &&
-        !isPixExpired(existingPayment.dateOfExpiration)
+        !isPixExpired(existingPayment.dateOfExpiration) &&
+        (!existingPayment.transactionAmount ||
+          Math.abs(existingPayment.transactionAmount - chargeAmount) < 0.01)
       ) {
         pix = {
           mpPaymentId: existingPayment.id,
           status: existingPayment.status,
+          amount: existingPayment.transactionAmount || chargeAmount,
           pixCopiaCola: existingPayment.pixCopiaCola,
           qrCodeBase64: existingPayment.qrCodeBase64 || '',
           expiresAt:
@@ -119,7 +142,6 @@ export async function createBookingWithPix(
     let generatedNewPix = false;
     if (!pix) {
       const description = `Eco Jato Delivery (${record.ID_OS}) - ${record.Servico}`;
-      const chargeAmount = await sheetsService.getRemainingOsChargeAmount(record);
       try {
         pix = await mercadoPagoService.createPixPayment({
           osCode: record.ID_OS,
@@ -156,6 +178,7 @@ export async function createBookingWithPix(
       pixCopiaCola: pix.pixCopiaCola,
       qrCodeBase64: pix.qrCodeBase64,
       pixExpiresAt: pix.expiresAt,
+      pixAmount: chargeAmount,
       pixAttempt: generatedNewPix ? nextAttempt : meta?.pixAttempt || 1,
     });
   } else if (!reusedExisting) {
@@ -248,137 +271,165 @@ export async function generateOrSendBookingCharge(params: {
   idMoto?: string;
   skipWhatsApp?: boolean;
 }): Promise<BookingChargeDispatchResult> {
-  const existing = await sheetsService.findAgendamentoByOsCode(params.osCode);
-  if (!existing) {
-    throw new Error(`OS ${params.osCode} não encontrada.`);
-  }
-  if (params.idMoto && existing.Unidade_Moto.toUpperCase() !== params.idMoto.trim().toUpperCase()) {
-    throw new Error('Esta OS pertence a outra unidade móvel.');
-  }
-  if (INACTIVE_BOOKING_STATUSES.has(existing.Status_OS.toLowerCase())) {
-    throw new Error(`Não é possível cobrar uma OS com status ${existing.Status_OS}.`);
-  }
-
-  const paymentUrl = buildBookingPaymentUrl(existing.ID_OS);
-  const payLower = existing.Status_Pagamento.toLowerCase();
-  if (payLower === 'pago' || payLower === 'approved') {
-    return {
-      alreadyPaid: true,
-      record: existing,
-      pix: null,
-      paymentUrl,
-      sentWhatsApp: false,
-    };
-  }
-
-  const meta = await sheetsService.getOsPaymentMeta(existing.ID_OS);
-  const paymentMode = sheetsService.inferPaymentMode(existing, meta);
-  const chargeAmount = await sheetsService.getRemainingOsChargeAmount(existing);
-  const nextAttempt = (meta?.pixAttempt || 0) + 1;
-
-  let pix = mercadoPagoService.getCachedPix(existing.ID_OS);
-
-  if (!pix && meta?.pixCopiaCola && existing.MP_Payment_ID && !isPixExpired(meta.pixExpiresAt)) {
-    pix = {
-      mpPaymentId: existing.MP_Payment_ID,
-      status: 'pending',
-      pixCopiaCola: meta.pixCopiaCola,
-      qrCodeBase64: meta.qrCodeBase64 || '',
-      expiresAt: meta.pixExpiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-      isDemo: mercadoPagoService.isDemo(),
-    };
-  }
-
-  if (!pix && existing.MP_Payment_ID && !mercadoPagoService.isDemo()) {
-    try {
-      const mp = await mercadoPagoService.getPaymentById(existing.MP_Payment_ID);
-      if (mp && mp.status === 'approved') {
-        const confirmed = await confirmPaymentAndDispatch({
-          idOs: existing.ID_OS,
-          mpPaymentId: mp.id,
-        });
-        return {
-          alreadyPaid: true,
-          record: confirmed.record,
-          pix: null,
-          paymentUrl,
-          sentWhatsApp: false,
-        };
-      }
-      if (
-        mp &&
-        mp.status === 'pending' &&
-        mp.pixCopiaCola &&
-        !isPixExpired(mp.dateOfExpiration) &&
-        Math.abs((mp.transactionAmount || 0) - chargeAmount) < 0.02
-      ) {
-        pix = {
-          mpPaymentId: mp.id,
-          status: mp.status,
-          pixCopiaCola: mp.pixCopiaCola,
-          qrCodeBase64: mp.qrCodeBase64 || '',
-          expiresAt: mp.dateOfExpiration || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-          isDemo: false,
-        };
-      }
-    } catch {
-      // Fall through and create fresh Pix
+  const cleanOs = String(params.osCode || '').trim().toUpperCase();
+  return sheetsService.withLock(`charge:${cleanOs}`, async () => {
+    const existing = await sheetsService.findAgendamentoByOsCode(cleanOs);
+    if (!existing) {
+      throw new Error(`OS ${params.osCode} não encontrada.`);
     }
-  }
+    if (params.idMoto && existing.Unidade_Moto.toUpperCase() !== params.idMoto.trim().toUpperCase()) {
+      throw new Error('Esta OS pertence a outra unidade móvel.');
+    }
+    if (INACTIVE_BOOKING_STATUSES.has(existing.Status_OS.toLowerCase())) {
+      throw new Error(`Não é possível cobrar uma OS com status ${existing.Status_OS}.`);
+    }
 
-  let generatedNewPix = false;
-  if (!pix) {
-    const description = `Eco Jato Delivery (${existing.ID_OS}) - ${existing.Servico}`;
-    pix = await mercadoPagoService.createPixPayment({
-      osCode: existing.ID_OS,
-      amount: chargeAmount,
-      description,
-      payerName: existing.Cliente_Nome,
-      attempt: nextAttempt,
-      forceNew: nextAttempt > 1,
-    });
-    generatedNewPix = true;
-  }
-
-  const updated =
-    existing.MP_Payment_ID === pix.mpPaymentId
-      ? existing
-      : await sheetsService.updateAgendamento(existing.ID_OS, {
-          MP_Payment_ID: pix.mpPaymentId,
-        });
-
-  await sheetsService.setOsPaymentMeta(updated.ID_OS, {
-    paymentMode,
-    paymentUrl,
-    pixCopiaCola: pix.pixCopiaCola,
-    qrCodeBase64: pix.qrCodeBase64,
-    pixExpiresAt: pix.expiresAt,
-    pixAttempt: generatedNewPix ? nextAttempt : meta?.pixAttempt || 1,
-    ...(params.skipWhatsApp ? {} : { chargeSentAt: getBelemNow().isoDateTime }),
-  });
-
-  let sentWhatsApp = false;
-  if (!params.skipWhatsApp) {
-    try {
-      await notificationService.sendCustomerBookingPaymentChargeWhatsApp({
-        record: { ...updated, Valor_Total: chargeAmount },
+    const paymentUrl = buildBookingPaymentUrl(existing.ID_OS);
+    const payLower = existing.Status_Pagamento.toLowerCase();
+    if (payLower === 'pago' || payLower === 'approved') {
+      return {
+        alreadyPaid: true,
+        record: existing,
+        pix: null,
         paymentUrl,
-        pixCopiaCola: pix.pixCopiaCola,
-        trigger: params.trigger,
-      });
-      sentWhatsApp = true;
-    } catch (err) {
-      console.error('[Orchestrator] Erro ao enviar cobrança Pix da OS pelo WhatsApp da Eco Jato:', err);
+        sentWhatsApp: false,
+      };
     }
-  }
 
-  return {
-    alreadyPaid: false,
-    record: updated,
-    pix,
-    paymentUrl,
-    sentWhatsApp,
-  };
+    const meta = await sheetsService.getOsPaymentMeta(existing.ID_OS);
+    const paymentMode = sheetsService.inferPaymentMode(existing, meta);
+    const chargeAmount = await sheetsService.getRemainingOsChargeAmount(existing);
+    const nextAttempt = (meta?.pixAttempt || 0) + 1;
+
+    // 1. Em produção, verifica PRIMEIRO no Mercado Pago se o pagamento existente já foi aprovado ou cancelado
+    let liveMpPending: PixPaymentResult | null = null;
+    if (existing.MP_Payment_ID && !mercadoPagoService.isDemo()) {
+      try {
+        const mp = await mercadoPagoService.getPaymentById(existing.MP_Payment_ID);
+        if (mp && mp.status === 'approved') {
+          if (!mp.transactionAmount || mp.transactionAmount >= chargeAmount - 0.02) {
+            const confirmed = await confirmPaymentAndDispatch({
+              idOs: existing.ID_OS,
+              mpPaymentId: mp.id,
+            });
+            return {
+              alreadyPaid: true,
+              record: confirmed.record,
+              pix: null,
+              paymentUrl,
+              sentWhatsApp: false,
+            };
+          }
+        }
+        if (
+          mp &&
+          mp.status === 'pending' &&
+          mp.pixCopiaCola &&
+          !isPixExpired(mp.dateOfExpiration) &&
+          Math.abs((mp.transactionAmount || chargeAmount) - chargeAmount) < 0.02
+        ) {
+          liveMpPending = {
+            mpPaymentId: mp.id,
+            status: mp.status,
+            amount: mp.transactionAmount || chargeAmount,
+            pixCopiaCola: mp.pixCopiaCola,
+            qrCodeBase64: mp.qrCodeBase64 || meta?.qrCodeBase64 || '',
+            expiresAt: mp.dateOfExpiration || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+            isDemo: false,
+          };
+        } else if (mp && mp.status !== 'pending') {
+          mercadoPagoService.invalidateCachedPix(existing.ID_OS);
+        }
+      } catch {
+        // Fall through to cached/meta or create fresh Pix
+      }
+    }
+
+    let pix: PixPaymentResult | undefined = liveMpPending || undefined;
+
+    if (!pix) {
+      const cached = mercadoPagoService.getCachedPix(existing.ID_OS);
+      if (cached && (!cached.amount || Math.abs(cached.amount - chargeAmount) < 0.01)) {
+        pix = cached;
+      }
+    }
+
+    if (
+      !pix &&
+      meta?.pixCopiaCola &&
+      existing.MP_Payment_ID &&
+      !isPixExpired(meta.pixExpiresAt) &&
+      (!meta.pixAmount || Math.abs(meta.pixAmount - chargeAmount) < 0.01)
+    ) {
+      pix = {
+        mpPaymentId: existing.MP_Payment_ID,
+        status: 'pending',
+        amount: chargeAmount,
+        pixCopiaCola: meta.pixCopiaCola,
+        qrCodeBase64: meta.qrCodeBase64 || '',
+        expiresAt: meta.pixExpiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        isDemo: mercadoPagoService.isDemo(),
+      };
+    }
+
+    let generatedNewPix = false;
+    if (!pix) {
+      const description = `Eco Jato Delivery (${existing.ID_OS}) - ${existing.Servico}`;
+      pix = await mercadoPagoService.createPixPayment({
+        osCode: existing.ID_OS,
+        amount: chargeAmount,
+        description,
+        payerName: existing.Cliente_Nome,
+        attempt: nextAttempt,
+        forceNew: nextAttempt > 1,
+      });
+      generatedNewPix = true;
+    }
+
+    const updated =
+      existing.MP_Payment_ID === pix.mpPaymentId
+        ? existing
+        : await sheetsService.updateAgendamento(existing.ID_OS, {
+            MP_Payment_ID: pix.mpPaymentId,
+          });
+
+    await sheetsService.setOsPaymentMeta(updated.ID_OS, {
+      paymentMode,
+      paymentUrl,
+      pixCopiaCola: pix.pixCopiaCola,
+      qrCodeBase64: pix.qrCodeBase64,
+      pixExpiresAt: pix.expiresAt,
+      pixAmount: chargeAmount,
+      pixAttempt: generatedNewPix ? nextAttempt : meta?.pixAttempt || 1,
+    });
+
+    let sentWhatsApp = false;
+    if (!params.skipWhatsApp) {
+      try {
+        await notificationService.sendCustomerBookingPaymentChargeWhatsApp({
+          record: { ...updated, Valor_Total: chargeAmount },
+          paymentUrl,
+          pixCopiaCola: pix.pixCopiaCola,
+          trigger: params.trigger,
+        });
+        sentWhatsApp = true;
+        // Só registra chargeSentAt após o envio no WhatsApp realmente ter sucesso!
+        await sheetsService.setOsPaymentMeta(updated.ID_OS, {
+          chargeSentAt: getBelemNow().isoDateTime,
+        });
+      } catch (err) {
+        console.error('[Orchestrator] Erro ao enviar cobrança Pix da OS pelo WhatsApp da Eco Jato:', err);
+      }
+    }
+
+    return {
+      alreadyPaid: false,
+      record: updated,
+      pix,
+      paymentUrl,
+      sentWhatsApp,
+    };
+  });
 }
 
 export async function confirmPaymentAndDispatch(params: {
@@ -386,6 +437,7 @@ export async function confirmPaymentAndDispatch(params: {
   mpPaymentId?: string;
 }): Promise<PaymentConfirmationDispatchResult> {
   const confirmation = await sheetsService.confirmBookingPayment(params);
+  mercadoPagoService.invalidateCachedPix(confirmation.record.ID_OS);
 
   if (confirmation.alreadyConfirmed) {
     return {
@@ -483,73 +535,104 @@ export async function handleWasherOperationalAction(params: {
   changed: boolean;
   chargeSent?: boolean;
 }> {
-  const existing = await sheetsService.findAgendamentoByOsCode(params.osCode);
-  if (!existing) {
-    throw new Error(`OS ${params.osCode} não encontrada.`);
-  }
-
-  const washer = await sheetsService.findLavadorByMotoId(existing.Unidade_Moto);
-  if (existing.Status_OS === params.status) {
-    return { record: existing, washer, changed: false, chargeSent: false };
-  }
-
-  const shouldCheckPhotos =
-    params.status === 'concluido' && params.requirePhotos !== false;
-  if (shouldCheckPhotos) {
-    const photoSummary = await sheetsService.getOsPhotoSummary(existing.ID_OS);
-    if (!photoSummary.readyToComplete) {
-      throw new PhotosRequiredError(existing.ID_OS, photoSummary);
+  const cleanOs = String(params.osCode || '').trim().toUpperCase();
+  return sheetsService.withLock(`op:${cleanOs}`, async () => {
+    const existing = await sheetsService.findAgendamentoByOsCode(cleanOs);
+    if (!existing) {
+      throw new Error(`OS ${params.osCode} não encontrada.`);
     }
-  }
 
-  const updated = await sheetsService.updateAgendamento(existing.ID_OS, {
-    Status_OS: params.status,
+    const osLower = existing.Status_OS.toLowerCase();
+    const payLower = existing.Status_Pagamento.toLowerCase();
+    if (INACTIVE_BOOKING_STATUSES.has(osLower) || INACTIVE_BOOKING_STATUSES.has(payLower)) {
+      throw new Error(`Não é possível atualizar a OS ${existing.ID_OS} pois ela está ${existing.Status_OS}.`);
+    }
+    if (osLower === 'aguardando_pagamento') {
+      throw new Error(
+        `A OS ${existing.ID_OS} ainda está aguardando pagamento Pix antecipado antes de iniciar o atendimento.`
+      );
+    }
+    if (osLower === 'concluido' && params.status === 'em_deslocamento') {
+      throw new Error(`A OS ${existing.ID_OS} já foi concluída e não pode voltar para Em Deslocamento.`);
+    }
+
+    const washer = await sheetsService.findLavadorByMotoId(existing.Unidade_Moto);
+    if (osLower === params.status) {
+      return { record: existing, washer, changed: false, chargeSent: false };
+    }
+
+    const shouldCheckPhotos =
+      params.status === 'concluido' && params.requirePhotos !== false;
+    if (shouldCheckPhotos) {
+      const photoSummary = await sheetsService.getOsPhotoSummary(existing.ID_OS);
+      if (!photoSummary.readyToComplete) {
+        throw new PhotosRequiredError(existing.ID_OS, photoSummary);
+      }
+    }
+
+    const updated = await sheetsService.updateAgendamento(existing.ID_OS, {
+      Status_OS: params.status,
+    });
+
+    if (params.status === 'concluido') {
+      await sheetsService.setOsPaymentMeta(updated.ID_OS, {
+        completedAt: getBelemNow().isoDateTime,
+      });
+    }
+
+    let chargeSent = false;
+    const meta = await sheetsService.getOsPaymentMeta(updated.ID_OS);
+    const paymentMode = sheetsService.inferPaymentMode(updated, meta);
+    const isUnpaid =
+      updated.Status_Pagamento.toLowerCase() !== 'pago' &&
+      updated.Status_Pagamento.toLowerCase() !== 'approved';
+
+    if (params.status === 'em_deslocamento') {
+      try {
+        await notificationService.notifyCustomerWasherEnRoute({
+          record: updated,
+          washer,
+        });
+      } catch (err) {
+        console.error('[Orchestrator] Falha ao notificar cliente (A Caminho):', err);
+      }
+      // Se pagamento for antes do serviço (não pós-pago), dispara Pix oficial automaticamente ao sair a caminho!
+      const settings = await sheetsService.getOperationalSettings();
+      if (isUnpaid && paymentMode === 'antes_servico' && settings.autoChargeOnEnRoute) {
+        try {
+          const charge = await generateOrSendBookingCharge({
+            osCode: updated.ID_OS,
+            trigger: 'en_route',
+          });
+          chargeSent = charge.sentWhatsApp;
+        } catch (err) {
+          console.error('[Orchestrator] Falha ao enviar cobrança automática em deslocamento:', err);
+        }
+      }
+    } else if (params.status === 'concluido') {
+      try {
+        await notificationService.notifyCustomerWashCompleted({
+          record: updated,
+        });
+      } catch (err) {
+        console.error('[Orchestrator] Falha ao notificar cliente (Concluído):', err);
+      }
+      // Se ainda não estiver pago (ex.: 1ª lavagem pós-paga), dispara cobrança Pix oficial automaticamente!
+      if (isUnpaid) {
+        try {
+          const charge = await generateOrSendBookingCharge({
+            osCode: updated.ID_OS,
+            trigger: 'post_wash',
+          });
+          chargeSent = charge.sentWhatsApp;
+        } catch (err) {
+          console.error('[Orchestrator] Falha ao enviar cobrança pós-lavagem:', err);
+        }
+      }
+    }
+
+    return { record: updated, washer, changed: true, chargeSent };
   });
-
-  let chargeSent = false;
-  const meta = await sheetsService.getOsPaymentMeta(updated.ID_OS);
-  const paymentMode = sheetsService.inferPaymentMode(updated, meta);
-  const isUnpaid =
-    updated.Status_Pagamento.toLowerCase() !== 'pago' &&
-    updated.Status_Pagamento.toLowerCase() !== 'approved';
-
-  if (params.status === 'em_deslocamento') {
-    await notificationService.notifyCustomerWasherEnRoute({
-      record: updated,
-      washer,
-    });
-    // Se pagamento for antes do serviço (não pós-pago), dispara Pix oficial automaticamente ao sair a caminho!
-    const settings = await sheetsService.getOperationalSettings();
-    if (isUnpaid && paymentMode === 'antes_servico' && settings.autoChargeOnEnRoute) {
-      try {
-        const charge = await generateOrSendBookingCharge({
-          osCode: updated.ID_OS,
-          trigger: 'en_route',
-        });
-        chargeSent = charge.sentWhatsApp;
-      } catch (err) {
-        console.error('[Orchestrator] Falha ao enviar cobrança automática em deslocamento:', err);
-      }
-    }
-  } else if (params.status === 'concluido') {
-    await notificationService.notifyCustomerWashCompleted({
-      record: updated,
-    });
-    // Se ainda não estiver pago (ex.: 1ª lavagem pós-paga), dispara cobrança Pix oficial automaticamente!
-    if (isUnpaid) {
-      try {
-        const charge = await generateOrSendBookingCharge({
-          osCode: updated.ID_OS,
-          trigger: 'post_wash',
-        });
-        chargeSent = charge.sentWhatsApp;
-      } catch (err) {
-        console.error('[Orchestrator] Falha ao enviar cobrança pós-lavagem:', err);
-      }
-    }
-  }
-
-  return { record: updated, washer, changed: true, chargeSent };
 }
 
 const arrivalCooldownMap = new Map<string, number>();
@@ -624,7 +707,7 @@ export async function createWasherFieldExtraWithPix(
   },
   referenceDate: Date = new Date()
 ): Promise<CreateFieldExtraWithPixResult> {
-  const record = await sheetsService.findAgendamentoByOsOrPhone(params.osCode);
+  const record = await sheetsService.findAgendamentoByOsCode(params.osCode);
   if (!record) {
     throw new Error(`OS ${params.osCode} não encontrada.`);
   }
@@ -658,6 +741,7 @@ export async function createWasherFieldExtraWithPix(
     amount: valorTotal,
     description: `Eco Jato Extra (${record.ID_OS}) - ${extrasLabel}`,
     payerName: record.Cliente_Nome,
+    attempt: 1,
   });
 
   const extraCharge = await sheetsService.createWasherExtraCharge(
@@ -672,6 +756,8 @@ export async function createWasherFieldExtraWithPix(
       mpPaymentId: pix.mpPaymentId,
       pixCopiaCola: pix.pixCopiaCola,
       qrCodeBase64: pix.qrCodeBase64,
+      pixExpiresAt: pix.expiresAt,
+      pixAttempt: 1,
     },
     referenceDate
   );
@@ -696,6 +782,78 @@ export async function createWasherFieldExtraWithPix(
     record,
     sentWhatsApp,
   };
+}
+
+/**
+ * Garante que o Pix de um serviço extra de campo ainda está válido; se expirou (>30 min),
+ * consulta status ao vivo no Mercado Pago e gera um novo QR Code automaticamente.
+ */
+export async function ensureFreshFieldExtraPix(
+  extraId: string
+): Promise<WasherExtraChargeRecord | null> {
+  const cleanId = String(extraId || '').trim().toUpperCase();
+  if (!cleanId) return null;
+
+  return sheetsService.withLock(`extra-pix:${cleanId}`, async () => {
+    let extra = await sheetsService.getWasherExtraChargeById(cleanId);
+    if (!extra) return null;
+    if (extra.statusPagamento !== 'aguardando_pagamento') {
+      return extra;
+    }
+
+    if (extra.mpPaymentId && !mercadoPagoService.isDemo()) {
+      try {
+        const mp = await mercadoPagoService.getPaymentById(extra.mpPaymentId);
+        if (mp && mp.status === 'approved') {
+          if (!mp.transactionAmount || mp.transactionAmount >= extra.valorTotal - 0.02) {
+            const confirmed = await confirmExtraPaymentAndDispatch({
+              extraId: extra.id,
+              mpPaymentId: mp.id,
+            });
+            return confirmed.extraCharge;
+          }
+        }
+        if (mp && mp.status === 'pending' && mp.pixCopiaCola && !isPixExpired(mp.dateOfExpiration)) {
+          return extra;
+        }
+      } catch {
+        // ignore transient MP lookup error
+      }
+    }
+
+    if (extra.pixCopiaCola && extra.pixExpiresAt && !isPixExpired(extra.pixExpiresAt)) {
+      return extra;
+    }
+
+    // Pix legado sem pixExpiresAt ou expirado -> verifica se criado há <28min antes de regenerar
+    if (extra.pixCopiaCola && !extra.pixExpiresAt) {
+      const createdMs = sheetsService.parseBelemDateTimeMs(extra.createdAt);
+      if (createdMs && Date.now() - createdMs < 28 * 60 * 1000) {
+        return extra;
+      }
+    }
+
+    const nextAttempt = (extra.pixAttempt || 1) + 1;
+    const extrasLabel = extra.extras.join(' + ');
+    const freshPix = await mercadoPagoService.createPixPayment({
+      osCode: extra.id,
+      amount: extra.valorTotal,
+      description: `Eco Jato Extra (${extra.osCode}) - ${extrasLabel}`,
+      payerName: extra.clienteNome,
+      attempt: nextAttempt,
+      forceNew: true,
+    });
+
+    extra = await sheetsService.updateWasherExtraChargePix({
+      extraId: extra.id,
+      mpPaymentId: freshPix.mpPaymentId,
+      pixCopiaCola: freshPix.pixCopiaCola,
+      qrCodeBase64: freshPix.qrCodeBase64,
+      pixExpiresAt: freshPix.expiresAt,
+      pixAttempt: nextAttempt,
+    });
+    return extra;
+  });
 }
 
 export async function confirmExtraPaymentAndDispatch(

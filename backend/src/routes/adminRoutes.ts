@@ -423,16 +423,20 @@ export function createAdminRouter(): Router {
       }
 
       const { markAsPaid, ...bookingInput } = parsed.data;
-      const created = await createBookingWithPix(bookingInput);
+      // Quando o admin já marca como pago, evita gerar Pix órfão no Mercado Pago e evita disparos contraditórios
+      const created = markAsPaid
+        ? await createBookingWithPix(
+            { ...bookingInput, paymentMode: 'antecipado' },
+            new Date(),
+            { skipPixAndSideEffects: true }
+          )
+        : await createBookingWithPix(bookingInput);
 
       let confirmedDispatch = null;
       if (markAsPaid) {
-        if (created.pix?.mpPaymentId && created.pix.isDemo) {
-          mercadoPagoService.markDemoPaymentApproved(created.pix.mpPaymentId);
-        }
         confirmedDispatch = await confirmPaymentAndDispatch({
           idOs: created.osCode,
-          mpPaymentId: created.pix?.mpPaymentId || `MANUAL-ADMIN-${Date.now()}`,
+          mpPaymentId: `MANUAL-ADMIN-${Date.now()}`,
         });
       }
 
@@ -865,9 +869,9 @@ export function createAdminRouter(): Router {
     });
   });
 
-  router.get('/backup', (_req: Request, res: Response) => {
+  router.get('/backup', async (_req: Request, res: Response) => {
     try {
-      const snapshot = sheetsService.getDatabaseBackupPayload();
+      const snapshot = await sheetsService.getDatabaseBackupPayload();
       const filename = `ecojato-backup-${getBelemNow().isoDate}.json`;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);

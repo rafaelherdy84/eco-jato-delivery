@@ -66,8 +66,12 @@
     const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
     const res = await fetch(url, { ...options, headers });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && !path.includes('/auth/')) {
+    if ((res.status === 401 || (res.status === 403 && data.code === 'WASHER_INACTIVE')) && !path.includes('/auth/')) {
       logout(false);
+      if (data.code === 'WASHER_INACTIVE' && $('washer-login-error')) {
+        $('washer-login-error').textContent = data.error || 'Seu acesso foi desativado pela gestão.';
+        $('washer-login-error').classList.remove('hidden');
+      }
       throw new Error(data.error || 'Sessão expirada. Entre novamente.');
     }
     if (!res.ok) {
@@ -186,7 +190,11 @@
 
       if (state.highlightOs) {
         setTimeout(() => {
-          const card = document.querySelector(`[data-os-card="${state.highlightOs}"]`);
+          const safeOs =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(state.highlightOs)
+              : state.highlightOs.replace(/[^A-Za-z0-9_-]/g, '');
+          const card = safeOs ? document.querySelector(`[data-os-card="${safeOs}"]`) : null;
           if (card) {
             card.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }
@@ -694,13 +702,17 @@
     stopExtraPolling();
     if (!isPaid) {
       state.extraPollTimer = setInterval(async () => {
+        if (document.hidden) return;
         try {
           const check = await api(`/api/washer/extras/${encodeURIComponent(extraCharge.id)}`);
-          if (check.extraCharge?.statusPagamento === 'pago') {
+          const st = String(check.extraCharge?.statusPagamento || '').toLowerCase();
+          if (st === 'pago') {
             stopExtraPolling();
             showExtraPixResult(check.extraCharge, true);
             showToast(`💰 Extra pago! +${formatBRL(check.extraCharge.comissaoLavador)} na sua comissão!`);
             await Promise.all([loadSchedule(), loadCycleReport()]);
+          } else if (st === 'cancelado' || st === 'expirado') {
+            stopExtraPolling();
           }
         } catch {
           // ignore transient poll error
@@ -872,11 +884,16 @@
           const res = await api(`/api/washer/os/${encodeURIComponent(osCode)}/send-charge`, {
             method: 'POST',
           });
-          showToast(
-            res.alreadyPaid
-              ? '✅ Esta OS já foi paga pelo cliente!'
-              : '💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!'
-          );
+          if (res.alreadyPaid) {
+            showToast('✅ Esta OS já foi paga pelo cliente!');
+          } else if (res.sentWhatsApp) {
+            showToast('💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!');
+          } else {
+            showToast(
+              '⚠️ Pix gerado, mas houve falha no envio pelo WhatsApp. Tente reenviar ou avise a central.',
+              'error'
+            );
+          }
           await loadSchedule();
         } catch (err) {
           showToast(err.message || 'Erro ao enviar cobrança pela Eco Jato.', 'error');

@@ -437,7 +437,8 @@ export class NotificationService {
   }
 
   public async downloadWhatsAppMediaBase64(
-    rawMessage: Record<string, unknown>
+    rawMessage: Record<string, unknown>,
+    fallbackMimeType?: string
   ): Promise<{ buffer: Buffer; mimeType: string } | null> {
     if (env.demoMode || env.whatsapp.provider !== 'evolution') return null;
     if (!env.whatsapp.evolutionUrl || !env.whatsapp.evolutionApiKey) return null;
@@ -463,9 +464,25 @@ export class NotificationService {
       const cleanB64 = data.base64.replace(/^data:[^;]+;base64,/, '');
       const buffer = Buffer.from(cleanB64, 'base64');
       if (buffer.length === 0 || buffer.length > 6 * 1024 * 1024) return null;
+
+      // Infere MIME real da mensagem recebida (evita enviar áudio OGG como image/jpeg pro Gemini!)
+      let rawInner: Record<string, any> = (rawMessage?.message as Record<string, any>) || {};
+      for (let i = 0; i < 4; i++) {
+        if (rawInner?.ephemeralMessage?.message) rawInner = rawInner.ephemeralMessage.message;
+        else if (rawInner?.viewOnceMessage?.message) rawInner = rawInner.viewOnceMessage.message;
+        else if (rawInner?.viewOnceMessageV2?.message) rawInner = rawInner.viewOnceMessageV2.message;
+        else break;
+      }
+      const inferredMime =
+        data.mimetype ||
+        rawInner?.audioMessage?.mimetype ||
+        rawInner?.imageMessage?.mimetype ||
+        fallbackMimeType ||
+        (rawInner?.audioMessage ? 'audio/ogg' : 'image/jpeg');
+
       return {
         buffer,
-        mimeType: data.mimetype || 'image/jpeg',
+        mimeType: String(inferredMime).split(';')[0].trim() || 'image/jpeg',
       };
     } catch (error) {
       console.warn('[WhatsApp] Falha ao baixar mídia recebida:', error);

@@ -228,6 +228,8 @@
       const parts = window.location.pathname.replace(/\/+$/, '').split('/');
       const osCode = decodeURIComponent(parts[parts.length - 1] || '').toUpperCase();
       let pollTimer = null;
+      let hasLoadedOnce = false;
+      let isFetching = false;
 
       const $ = (id) => document.getElementById(id);
       const formatBRL = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -238,11 +240,22 @@
       };
 
       async function loadBooking() {
+        if (isFetching) return;
+        isFetching = true;
         try {
           const res = await fetch(`${API_BASE}/api/public/bookings/${encodeURIComponent(osCode)}/payment`);
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'OS não encontrada.');
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 404) {
+            const statusBox = $('os-status-box');
+            statusBox.className = 'status-box error';
+            statusBox.textContent = data.error || 'OS não encontrada.';
+            $('os-pix-section').classList.add('hidden');
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            return;
+          }
+          if (!res.ok) throw new Error(data.error || 'Erro ao carregar pagamento.');
 
+          hasLoadedOnce = true;
           const b = data.booking;
           $('os-content').classList.remove('hidden');
           $('os-client-name').textContent = b.clientePrimeiroNome || 'Cliente';
@@ -255,8 +268,8 @@
           const payLower = String(b.statusPagamento || '').toLowerCase();
           const osLower = String(b.statusOs || '').toLowerCase();
           const paid = payLower === 'pago' || payLower === 'approved';
-          const inactive =
-            osLower === 'cancelado' || osLower === 'expirado' || payLower === 'cancelado' || payLower === 'expirado';
+          const inactiveStates = ['cancelado', 'expirado', 'reembolsado', 'estornado'];
+          const inactive = inactiveStates.includes(osLower) || inactiveStates.includes(payLower);
           if (paid) {
             statusBox.className = 'status-box paid';
             statusBox.textContent = '✅ Pagamento confirmado! Obrigado por escolher a Eco Jato Delivery.';
@@ -289,13 +302,14 @@
             $('os-demo-pay-btn').classList.toggle('hidden', !data.demoMode);
           }
         } catch (err) {
-          const statusBox = $('os-status-box');
-          statusBox.className = 'status-box error';
-          statusBox.textContent = err.message || 'Erro ao carregar pagamento.';
-          if (pollTimer) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+          // Mantém o QR e continua verificando em oscilações momentâneas de rede (ex: troca pro app do banco)
+          if (!hasLoadedOnce) {
+            const statusBox = $('os-status-box');
+            statusBox.className = 'status-box error';
+            statusBox.textContent = err.message || 'Oscilação de conexão. Tentando reconectar automaticamente...';
           }
+        } finally {
+          isFetching = false;
         }
       }
 

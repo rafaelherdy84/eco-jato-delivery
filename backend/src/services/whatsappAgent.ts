@@ -729,12 +729,21 @@ export class WhatsAppAgentService {
         throw err;
       }
 
-      session.history = this.trimSessionHistory(session.history);
-
-      if (!finalText) {
-        finalText =
-          'Opa, tive um pequeno contratempo técnico por aqui! Pode repetir rapidinho pra eu te ajudar agora mesmo? 😊';
+      // Garante integridade do histórico caso MAX_TOOL_ROUNDS estoure ou o modelo devolva candidato vazio/bloqueado
+      const lastEntry = session.history[session.history.length - 1];
+      if (!finalText || !lastEntry || lastEntry.role !== 'model') {
+        session.history.length = historySnapshotLen;
+        if (!finalText) {
+          finalText =
+            'Opa, tive um pequeno contratempo técnico por aqui! Pode repetir rapidinho pra eu te ajudar agora mesmo? 😊';
+        }
+        session.history.push(
+          { role: 'user', parts: [{ text: params.text.trim() }] },
+          { role: 'model', parts: [{ text: finalText }] }
+        );
       }
+
+      session.history = this.trimSessionHistory(session.history);
 
       // Guardrail: never leak raw Pix code inside the text bubble if we are sending it isolated
       if (isolatedPixCode) {

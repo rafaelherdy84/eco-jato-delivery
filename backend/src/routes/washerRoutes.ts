@@ -29,6 +29,7 @@ import {
   PhotosRequiredError,
   confirmExtraPaymentAndDispatch,
   createWasherFieldExtraWithPix,
+  ensureFreshFieldExtraPix,
   generateOrSendBookingCharge,
   handleWasherOperationalAction,
   notifyCustomerWasherArrivedAction,
@@ -209,9 +210,9 @@ export function createWasherRouter(): Router {
         return;
       }
 
-      const washer = await sheetsService.findLavadorByMotoId(check.idMoto);
+      const washer = await sheetsService.findLavadorByMotoIdExact(check.idMoto);
       if (!washer || washer.Status !== 'ativo') {
-        res.status(403).json({ error: 'Cadastro de lavador inativo.' });
+        res.status(403).json({ error: 'Cadastro de lavador inativo ou removido.' });
         return;
       }
 
@@ -290,7 +291,14 @@ export function createWasherRouter(): Router {
   router.get('/me', async (req: Request, res: Response) => {
     try {
       const session = getWasherSession(req);
-      const washer = await sheetsService.findLavadorByMotoId(session.idMoto);
+      const washer = await sheetsService.findLavadorByMotoIdExact(session.idMoto);
+      if (!washer || washer.Status !== 'ativo') {
+        res.status(403).json({
+          error: 'Seu acesso de lavador foi desativado pela gestão.',
+          code: 'WASHER_INACTIVE',
+        });
+        return;
+      }
       const nowBelem = getBelemNow();
       const currentCycle = getBillingCycleRange(undefined);
       res.json({
@@ -324,7 +332,8 @@ export function createWasherRouter(): Router {
         (b) =>
           b.Unidade_Moto.toUpperCase() === session.idMoto.toUpperCase() &&
           !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
-          !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
+          !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase()) &&
+          b.Status_OS.toLowerCase() !== 'aguardando_pagamento'
       );
 
       const enrich = async (b: (typeof myBookings)[number]) => {
@@ -541,6 +550,17 @@ export function createWasherRouter(): Router {
         res.status(403).json({ error: 'Esta OS pertence a outra unidade móvel.' });
         return;
       }
+      const existingOsLower = existing.Status_OS.toLowerCase();
+      if (
+        existingOsLower === 'concluido' ||
+        existingOsLower === 'aguardando_pagamento' ||
+        INACTIVE_BOOKING_STATUSES.has(existingOsLower)
+      ) {
+        res.status(400).json({
+          error: `Não é possível enviar fotos para uma OS com status "${existing.Status_OS}".`,
+        });
+        return;
+      }
 
       const { buffer, mimeType } = decodeImageDataUrl(parsed.data.imageDataUrl);
       const saved = await sheetsService.saveOsPhoto({
@@ -638,7 +658,7 @@ export function createWasherRouter(): Router {
     try {
       const session = getWasherSession(req);
       const extraId = String(req.params.extraId || '').trim().toUpperCase();
-      const extraCharge = await sheetsService.getWasherExtraChargeById(extraId);
+      let extraCharge = await sheetsService.getWasherExtraChargeById(extraId);
       if (!extraCharge) {
         res.status(404).json({ error: 'Cobrança extra não encontrada.' });
         return;
@@ -647,6 +667,22 @@ export function createWasherRouter(): Router {
         res.status(403).json({ error: 'Esta cobrança pertence a outra unidade.' });
         return;
       }
+      if (extraCharge.statusPagamento !== 'aguardando_pagamento') {
+        res.status(400).json({
+          error:
+            extraCharge.statusPagamento === 'pago'
+              ? 'Esta cobrança extra já foi paga.'
+              : 'Esta cobrança extra não está mais ativa.',
+        });
+        return;
+      }
+      // Garante que o Pix não esteja expirado antes de reenviar pelo WhatsApp oficial
+      extraCharge = (await ensureFreshFieldExtraPix(extraId)) || extraCharge;
+      if (extraCharge.statusPagamento === 'pago') {
+        res.status(400).json({ error: 'Esta cobrança extra já foi confirmada como paga!' });
+        return;
+      }
+
       const record = await sheetsService.findAgendamentoByOsCode(extraCharge.osCode);
       if (!record) {
         res.status(404).json({ error: 'OS vinculada não encontrada.' });

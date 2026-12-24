@@ -259,16 +259,29 @@
       const parts = window.location.pathname.replace(/\/+$/, '').split('/');
       const extraId = decodeURIComponent(parts[parts.length - 1] || '').toUpperCase();
       let pollTimer = null;
+      let hasLoadedOnce = false;
+      let isFetching = false;
 
       const $ = (id) => document.getElementById(id);
       const formatBRL = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
       async function loadExtra() {
+        if (isFetching) return;
+        isFetching = true;
         try {
           const res = await fetch(`${API_BASE}/api/public/extras/${encodeURIComponent(extraId)}`);
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Cobrança não encontrada.');
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 404) {
+            const statusBox = $('extra-status-box');
+            statusBox.className = 'status-box error';
+            statusBox.textContent = data.error || 'Cobrança não encontrada.';
+            $('ex-pix-section').classList.add('hidden');
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            return;
+          }
+          if (!res.ok) throw new Error(data.error || 'Erro ao carregar cobrança.');
 
+          hasLoadedOnce = true;
           const ex = data.extra;
           $('extra-content').classList.remove('hidden');
           $('ex-client-name').textContent = ex.clientePrimeiroNome || 'Cliente';
@@ -281,7 +294,8 @@
           $('ex-total-value').textContent = formatBRL(ex.valorTotal);
 
           const statusBox = $('extra-status-box');
-          if (ex.statusPagamento === 'pago') {
+          const payLower = String(ex.statusPagamento || '').toLowerCase();
+          if (payLower === 'pago' || payLower === 'approved') {
             statusBox.className = 'status-box paid';
             statusBox.textContent = '✅ Serviço Extra pago e confirmado! Nosso lavador já foi avisado.';
             $('ex-pix-section').classList.add('hidden');
@@ -289,7 +303,7 @@
               clearInterval(pollTimer);
               pollTimer = null;
             }
-          } else if (ex.statusPagamento === 'cancelado') {
+          } else if (['cancelado', 'expirado', 'reembolsado', 'estornado'].includes(payLower)) {
             statusBox.className = 'status-box error';
             statusBox.textContent = 'Esta cobrança foi cancelada.';
             $('ex-pix-section').classList.add('hidden');
@@ -310,13 +324,13 @@
             $('ex-demo-pay-btn').classList.toggle('hidden', !data.demoMode);
           }
         } catch (err) {
-          const statusBox = $('extra-status-box');
-          statusBox.className = 'status-box error';
-          statusBox.textContent = err.message || 'Erro ao carregar link de pagamento.';
-          if (pollTimer) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+          if (!hasLoadedOnce) {
+            const statusBox = $('extra-status-box');
+            statusBox.className = 'status-box error';
+            statusBox.textContent = err.message || 'Oscilação de conexão. Tentando reconectar automaticamente...';
           }
+        } finally {
+          isFetching = false;
         }
       }
 

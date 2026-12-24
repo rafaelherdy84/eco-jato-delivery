@@ -107,3 +107,25 @@ export const env = {
 export function hasGoogleCredentials(): boolean {
   return Boolean(env.google.serviceAccountEmail && env.google.privateKey);
 }
+
+export function assertProductionSecretsSafe(): void {
+  if (env.nodeEnv !== 'production' || env.demoMode) return;
+  const insecure: string[] = [];
+  if (env.actionLinkSecret === 'eco-jato-dev-action-secret-change-me') {
+    insecure.push('ACTION_LINK_SECRET');
+  }
+  if (
+    env.admin.sessionSecret === 'eco-jato-admin-session-secret-change-me' ||
+    env.admin.sessionSecret === 'eco-jato-dev-action-secret-change-me'
+  ) {
+    insecure.push('ADMIN_SESSION_SECRET');
+  }
+  if (env.admin.allowPasswordLogin && env.admin.password === 'ecojato2026') {
+    insecure.push('ADMIN_PASSWORD');
+  }
+  if (insecure.length > 0) {
+    throw new Error(
+      `[Config] Segredos inseguros em produção (${insecure.join(', ')}). Configure variáveis de ambiente fortes antes de iniciar.`
+    );
+  }
+}

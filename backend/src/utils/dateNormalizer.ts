@@ -251,11 +251,27 @@ export function buildBelemRFC3339(isoDate: string, hhmm: string, addMinutes = 0)
 }
 
 /**
+ * Formats a Date into Mercado Pago Brazil-compatible ISO-8601 string with explicit -03:00 offset
+ * (yyyy-MM-dd'T'HH:mm:ss.000-03:00). Avoids trailing 'Z' which Mercado Pago Pix rejects with HTTP 400.
+ */
+export function formatBelemIsoOffset(date: Date): string {
+  const b = getBelemNow(date);
+  const hh = String(b.hour).padStart(2, '0');
+  const mm = String(b.minute).padStart(2, '0');
+  const ss = String(b.second).padStart(2, '0');
+  return `${b.isoDate}T${hh}:${mm}:${ss}.000-03:00`;
+}
+
+/**
  * Normalizes Brazilian WhatsApp phone numbers to digits-only international format (55 + DDD + number).
  */
 export function normalizePhoneBR(raw: string): string {
-  const digits = String(raw ?? '').replace(/\D/g, '');
+  let digits = String(raw ?? '').replace(/\D/g, '');
   if (!digits) return '';
+  // Remove single leading trunk prefix '0' (e.g. 091984076853 -> 91984076853)
+  if (digits.startsWith('0') && (digits.length === 11 || digits.length === 12)) {
+    digits = digits.slice(1);
+  }
   if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
     return digits;
   }

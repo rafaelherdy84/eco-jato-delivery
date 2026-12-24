@@ -49,16 +49,25 @@ async function resolveActiveOsForWasher(
   text: string,
   preferStatuses: string[],
   todayIso: string,
-  allowUpcomingFallback = false
+  allowUpcomingFallback = false,
+  onlyUnpaid = false
 ): Promise<AgendamentoRecord | null> {
   const explicitOs = extractOsCode(text);
   const all = await sheetsService.listAgendamentos();
-  const mine = all.filter(
-    (b) =>
-      b.Unidade_Moto.toUpperCase() === idMoto.toUpperCase() &&
-      !INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) &&
-      !INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
-  );
+  const mine = all.filter((b) => {
+    if (
+      b.Unidade_Moto.toUpperCase() !== idMoto.toUpperCase() ||
+      INACTIVE_BOOKING_STATUSES.has(b.Status_OS.toLowerCase()) ||
+      INACTIVE_BOOKING_STATUSES.has(b.Status_Pagamento.toLowerCase())
+    ) {
+      return false;
+    }
+    if (onlyUnpaid && !explicitOs) {
+      const payLower = b.Status_Pagamento.toLowerCase();
+      if (payLower === 'pago' || payLower === 'approved') return false;
+    }
+    return true;
+  });
 
   if (explicitOs) {
     const exact = mine.find((b) => b.ID_OS.toUpperCase() === explicitOs);
@@ -342,20 +351,21 @@ export async function handleWasherIncomingWhatsApp(
     }
   }
 
-  // 2.4. Cobrar / Enviar Pix oficial da OS pela Eco Jato
+  // 2.4. Cobrar / Enviar Pix oficial da OS pela Eco Jato (prioriza OS em aberto / não pagas!)
   if (/\b(cobrar|cobranca|enviar pix|mandar pix)\b/.test(cmd)) {
     const targetOs = await resolveActiveOsForWasher(
       washer.ID_Moto,
       input.text,
       ['em_deslocamento', 'confirmado', 'concluido'],
       todayIso,
+      true,
       true
     );
     if (!targetOs) {
       return {
         action: 'charge_not_found',
         bubbles: [
-          `💳 Não encontrei nenhuma OS ativa para enviar cobrança, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
+          `💳 Não encontrei nenhuma OS com pagamento pendente para cobrar agora, ${firstName}.\n\nAbra seu painel:\n${portalLink}`,
         ],
       };
     }
@@ -365,12 +375,24 @@ export async function handleWasherIncomingWhatsApp(
       idMoto: washer.ID_Moto,
     });
     const chargeVal = await sheetsService.getRemainingOsChargeAmount(targetOs);
+    if (charge.alreadyPaid) {
+      return {
+        action: 'already_paid',
+        bubbles: [`✅ A OS *${targetOs.ID_OS}* (${targetOs.Cliente_Nome}) já está *PAGA* via Pix!`],
+      };
+    }
+    if (!charge.sentWhatsApp) {
+      return {
+        action: 'charge_send_failed',
+        bubbles: [
+          `⚠️ Gerei o Pix oficial da OS *${targetOs.ID_OS}* (${formatBRL(chargeVal)}), mas houve uma falha ao entregar no WhatsApp do cliente. Tente novamente em instantes ou avise a central.`,
+        ],
+      };
+    }
     return {
-      action: charge.alreadyPaid ? 'already_paid' : 'charge_sent',
+      action: 'charge_sent',
       bubbles: [
-        charge.alreadyPaid
-          ? `✅ A OS *${targetOs.ID_OS}* (${targetOs.Cliente_Nome}) já está *PAGA* via Pix!`
-          : `💳 *Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato* para o cliente da OS *${targetOs.ID_OS}* (${formatBRL(chargeVal)})!\n\nAssim que o cliente pagar, aviso você aqui na hora! 📲`,
+        `💳 *Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato* para o cliente da OS *${targetOs.ID_OS}* (${formatBRL(chargeVal)})!\n\nAssim que o cliente pagar, aviso você aqui na hora! 📲`,
       ],
     };
   }

@@ -14,10 +14,7 @@ export interface RateLimitOptions {
 }
 
 function getClientIp(req: Request): string {
-  const cfIp = req.header('cf-connecting-ip');
-  if (cfIp) return cfIp.trim();
-  const forwarded = req.header('x-forwarded-for');
-  if (forwarded) return forwarded.split(',')[0].trim();
+  // Relies on Express `trust proxy: 1` rather than blindly trusting spoofable forwarded headers
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 

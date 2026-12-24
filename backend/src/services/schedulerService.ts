@@ -130,12 +130,14 @@ export async function sendDailyWasherBriefings(options?: {
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Erro ao enviar WhatsApp';
+      const isPermanentInvalidNumber = /"exists"\s*:\s*false/i.test(msg);
       console.error(`[Scheduler] Falha ao enviar resumo 07:50 para ${washer.ID_Moto}:`, msg);
       await sheetsService.recordDailyBriefingWasherAttempt({
         idMoto: washer.ID_Moto,
         isoDate: todayIso,
         status: 'failed',
         error: msg.slice(0, 220),
+        forceAttempts: isPermanentInvalidNumber ? MAX_DAILY_BRIEFING_ATTEMPTS_PER_WASHER : undefined,
       });
       results.push({
         idMoto: washer.ID_Moto,
@@ -213,14 +215,18 @@ export async function sendPostpaidOverdueReminders(referenceDate: Date = new Dat
 
   for (const record of all) {
     if (record.Status_OS.toLowerCase() !== 'concluido') continue;
-    if (record.Status_Pagamento.toLowerCase() !== 'pos_pago_pendente') continue;
+    const payLower = record.Status_Pagamento.toLowerCase();
+    if (payLower !== 'pos_pago_pendente' && payLower !== 'pendente_no_local') continue;
 
     const meta = await sheetsService.getOsPaymentMeta(record.ID_OS);
     if (meta?.postpaidReminderSentAt) continue;
-    if (!meta?.chargeSentAt) continue;
 
-    const chargeSentMs = sheetsService.parseBelemDateTimeMs(meta.chargeSentAt);
-    if (!chargeSentMs || nowMs - chargeSentMs < 2 * 60 * 60 * 1000) continue;
+    // Mede as 2h a partir da conclusão real (completedAt), com fallback para chargeSentAt
+    const referenceTsStr = meta?.completedAt || meta?.chargeSentAt;
+    if (!referenceTsStr) continue;
+
+    const refMs = sheetsService.parseBelemDateTimeMs(referenceTsStr);
+    if (!refMs || nowMs - refMs < 2 * 60 * 60 * 1000) continue;
 
     try {
       const charge = await generateOrSendBookingCharge({
@@ -306,7 +312,7 @@ export function startOperationalScheduler(): void {
       }
 
       // 3. Snapshot diário rotativo do banco JSON (últimos 14 dias no Volume)
-      const backup = sheetsService.createDailyBackupSnapshot(now);
+      const backup = await sheetsService.createDailyBackupSnapshot(now);
       if (backup.created) {
         console.log(
           `[Scheduler] Backup diário criado: ${backup.filename} (${backup.totalSnapshots} snapshots).`

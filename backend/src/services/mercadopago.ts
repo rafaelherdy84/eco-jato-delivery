@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { env } from '../config/env.js';
+import { formatBelemIsoOffset } from '../utils/dateNormalizer.js';
 
 export interface CreatePixParams {
   osCode: string;
@@ -15,6 +16,7 @@ export interface CreatePixParams {
 export interface PixPaymentResult {
   mpPaymentId: string;
   status: string;
+  amount?: number;
   pixCopiaCola: string;
   qrCodeBase64: string;
   ticketUrl?: string;
@@ -108,16 +110,18 @@ export class MercadoPagoService {
   }
 
   public async createPixPayment(params: CreatePixParams): Promise<PixPaymentResult> {
+    const amount = Math.round(params.amount * 100) / 100;
+
     if (!params.forceNew) {
       const cached = this.getCachedPix(params.osCode);
-      if (cached && Math.abs(Number(cached.status === 'pending' ? 0 : 1)) === 0) {
+      const amountMatches = !cached?.amount || Math.abs(cached.amount - amount) < 0.01;
+      if (cached && cached.status === 'pending' && amountMatches) {
         return cached;
       }
     }
 
-    const amount = Math.round(params.amount * 100) / 100;
     const expiresDate = new Date(Date.now() + 30 * 60 * 1000);
-    const expiresAt = expiresDate.toISOString();
+    const expiresAt = formatBelemIsoOffset(expiresDate);
     const attempt = Math.max(1, Math.floor(params.attempt || 1));
 
     if (this.isDemo()) {
@@ -133,6 +137,7 @@ export class MercadoPagoService {
       const result: PixPaymentResult = {
         mpPaymentId,
         status: 'pending',
+        amount,
         pixCopiaCola,
         qrCodeBase64,
         expiresAt,
@@ -206,6 +211,7 @@ export class MercadoPagoService {
     const result: PixPaymentResult = {
       mpPaymentId: String(data.id),
       status: String(data.status || 'pending'),
+      amount,
       pixCopiaCola,
       qrCodeBase64,
       ticketUrl: txData.ticket_url ? String(txData.ticket_url) : undefined,

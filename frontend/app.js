@@ -302,7 +302,10 @@
     }
   }
 
+  let selectDateSeq = 0;
+
   async function selectDate(isoDate) {
+    const reqId = ++selectDateSeq;
     state.selectedDate = isoDate;
     state.selectedSlot = '';
     els.serviceDateInput.value = isoDate;
@@ -315,11 +318,13 @@
     try {
       const res = await fetch(`${API_BASE}/api/availability?date=${encodeURIComponent(isoDate)}`);
       const data = await res.json();
+      if (reqId !== selectDateSeq) return; // Ignora resposta atrasada de data anterior
       if (!res.ok) throw new Error(data.error || 'Erro ao consultar agenda.');
       state.availability = data;
       renderSlots(data);
     } catch (err) {
-      els.slotsGrid.innerHTML = `<p class="feedback-msg error">${err.message}</p>`;
+      if (reqId !== selectDateSeq) return;
+      els.slotsGrid.innerHTML = `<p class="feedback-msg error">${escapeHtml(err.message || 'Erro ao consultar agenda.')}</p>`;
     }
   }
 
@@ -778,8 +783,17 @@
         const data = await res.json();
         const stOs = String(data.statusOs || '').toLowerCase();
         const stPay = String(data.statusPagamento || '').toLowerCase();
-        if (stOs === 'cancelado' || stOs === 'expirado' || stPay === 'cancelado' || stPay === 'expirado') {
+        const inactiveStatuses = ['cancelado', 'expirado', 'reembolsado', 'estornado'];
+        if (inactiveStatuses.includes(stOs) || inactiveStatuses.includes(stPay)) {
           stopPaymentPolling();
+          if (els.pixStatusPill) {
+            els.pixStatusPill.textContent =
+              stPay === 'expirado' || stOs === 'expirado'
+                ? '⌛ Este Pix expirou. Clique abaixo para fazer um novo agendamento.'
+                : '❌ Este agendamento foi cancelado.';
+          }
+          if (els.copyPixBtn) els.copyPixBtn.disabled = true;
+          if (els.pixQrImg) els.pixQrImg.classList.add('hidden');
           return;
         }
         if (
@@ -830,13 +844,14 @@
         ? `✨ Pós-pago 1ª lavagem (${formatBRL(b.Valor_Total)} via Pix ao concluir)`
         : `💳 Pix oficial enviado antes de iniciar (${formatBRL(b.Valor_Total)})`;
 
+    const displayAddress = b.Endereco || els.endereco.value.trim();
     els.confirmedDetails.innerHTML = `
       <div><strong>📅 Data e Horário:</strong> ${formatIsoToBr(b.Data_Servico)} às ${escapeHtml(b.Horario)}</div>
       <div><strong>👤 Cliente:</strong> ${escapeHtml(b.Cliente_Nome)}</div>
       <div><strong>🚗 Veículo:</strong> ${escapeHtml(b.Veiculo)} (${escapeHtml(b.Placa)})</div>
       <div><strong>🧼 Serviço:</strong> ${escapeHtml(b.Servico)}</div>
       ${b.Extras_Adicionais ? `<div><strong>✨ Extras:</strong> ${escapeHtml(b.Extras_Adicionais)}</div>` : ''}
-      <div><strong>📍 Local:</strong> ${escapeHtml(b.Endereco)}</div>
+      ${displayAddress ? `<div><strong>📍 Local:</strong> ${escapeHtml(displayAddress)}</div>` : ''}
       <div><strong>💰 Pagamento:</strong> ${payLabel}</div>
       ${data.washer ? `<div><strong>🛵 Lavador:</strong> ${escapeHtml(data.washer.nome)} (${escapeHtml(data.washer.motoModelo)} ${escapeHtml(data.washer.cor)})</div>` : ''}
     `;
@@ -906,9 +921,12 @@
 
   els.clienteWhats.addEventListener('input', (e) => {
     let digits = e.target.value.replace(/\D/g, '');
-    // Remove código do país +55 quando o número é colado ou preenchido automaticamente pelo navegador
+    // Remove código do país +55 ou zero à esquerda (ex: 091...) ao colar/digitar
     if (digits.length >= 12 && digits.startsWith('55')) {
       digits = digits.slice(2);
+    }
+    if ((digits.length === 11 || digits.length === 12) && digits.startsWith('0')) {
+      digits = digits.slice(1);
     }
     digits = digits.slice(0, 11);
     if (digits.length > 6) {
@@ -943,6 +961,19 @@
   });
 
   els.applyCouponBtn.addEventListener('click', () => validateCoupon(false));
+  els.couponInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      validateCoupon(false);
+    }
+  });
+  els.couponInput.addEventListener('input', () => {
+    if (state.appliedCoupon && els.couponInput.value.trim().toUpperCase() !== state.appliedCoupon.codigo) {
+      state.appliedCoupon = null;
+      els.couponFeedback.classList.add('hidden');
+      renderSummary();
+    }
+  });
   els.bookingForm.addEventListener('submit', handleSubmitBooking);
   els.submitDesktopBtn.addEventListener('click', handleSubmitBooking);
   els.mobileBarCta.addEventListener('click', handleSubmitBooking);
@@ -1282,6 +1313,12 @@
     els.lookupPhoneStep.classList.remove('hidden');
     els.lookupFeedback.classList.add('hidden');
     els.lookupPhoneInput.focus();
+  });
+  els.lookupPhoneInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleLookupRequestCode();
+    }
   });
   els.lookupCodeInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {

@@ -49,6 +49,8 @@
     },
   };
 
+  const INACTIVE_STATUSES = new Set(['cancelado', 'expirado', 'reembolsado', 'estornado']);
+
   const STATUS_LABELS = {
     aguardando_pagamento: '⏳ Aguardando Pix',
     confirmado: '✅ Confirmado',
@@ -146,7 +148,7 @@
     });
 
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && path !== '/api/admin/login') {
+    if (res.status === 401 && !path.startsWith('/api/admin/login')) {
       logout(false);
       throw new Error(data.error || 'Sessão expirada. Faça login novamente.');
     }
@@ -639,7 +641,12 @@
     // Today's Agenda
     $('today-agenda-subtitle').textContent = `Data em Belém: ${formatISOToBR(analytics.todayIso)}`;
     const todayItems = state.bookings
-      .filter((b) => b.Data_Servico === analytics.todayIso && b.Status_OS !== 'cancelado')
+      .filter(
+        (b) =>
+          b.Data_Servico === analytics.todayIso &&
+          !INACTIVE_STATUSES.has(String(b.Status_OS || '').toLowerCase()) &&
+          !INACTIVE_STATUSES.has(String(b.Status_Pagamento || '').toLowerCase())
+      )
       .sort((a, b) => a.Horario.localeCompare(b.Horario));
 
     $('overview-today-list').innerHTML =
@@ -735,9 +742,11 @@
         const waLink = waDigits ? `https://wa.me/${waDigits}` : '';
 
         const actionBtns = [];
+        const osLower = String(b.Status_OS || '').toLowerCase();
         const payLower = String(b.Status_Pagamento || '').toLowerCase();
         const isPaid = payLower === 'pago' || payLower === 'approved';
-        if (!isPaid && b.Status_OS !== 'cancelado') {
+        const isInactive = INACTIVE_STATUSES.has(osLower) || INACTIVE_STATUSES.has(payLower);
+        if (!isPaid && !isInactive) {
           actionBtns.push(
             `<button class="btn btn-outline btn-xs" data-booking-action="send-charge" data-os="${escapeHtml(b.ID_OS)}" title="Enviar link e Pix oficial pelo WhatsApp da Eco Jato">💳 Enviar Pix</button>`
           );
@@ -745,12 +754,12 @@
             `<button class="btn btn-success btn-xs" data-booking-action="confirm" data-os="${escapeHtml(b.ID_OS)}">⚡ Confirmar Pix</button>`
           );
         }
-        if (b.Status_OS === 'confirmado') {
+        if (osLower === 'confirmado' && !isInactive) {
           actionBtns.push(
             `<button class="btn btn-primary btn-xs" data-booking-action="enroute" data-os="${escapeHtml(b.ID_OS)}">🛵 A Caminho</button>`
           );
         }
-        if (b.Status_OS === 'confirmado' || b.Status_OS === 'em_deslocamento') {
+        if ((osLower === 'confirmado' || osLower === 'em_deslocamento') && !isInactive) {
           actionBtns.push(
             `<button class="btn btn-success btn-xs" data-booking-action="complete" data-os="${escapeHtml(b.ID_OS)}">✅ Concluir</button>`
           );
@@ -758,7 +767,7 @@
         actionBtns.push(
           `<button class="btn btn-outline btn-xs" data-booking-action="edit" data-os="${escapeHtml(b.ID_OS)}">✏️ Editar</button>`
         );
-        if (b.Status_OS !== 'cancelado' && b.Status_OS !== 'concluido') {
+        if (!isInactive && osLower !== 'concluido') {
           actionBtns.push(
             `<button class="btn btn-danger btn-xs" data-booking-action="cancel" data-os="${escapeHtml(b.ID_OS)}">Cancelar</button>`
           );
@@ -825,11 +834,16 @@
         const res = await api(`/api/admin/bookings/${encodeURIComponent(osCode)}/send-charge`, {
           method: 'POST',
         });
-        showToast(
-          res.alreadyPaid
-            ? `OS ${osCode} já está paga!`
-            : `💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!`
-        );
+        if (res.alreadyPaid) {
+          showToast(`OS ${osCode} já está paga!`);
+        } else if (res.sentWhatsApp) {
+          showToast(`💳 Cobrança Pix oficial enviada pelo WhatsApp da Eco Jato!`);
+        } else {
+          showToast(
+            `⚠️ Pix gerado para a OS ${osCode}, mas falhou o envio no WhatsApp do cliente. Verifique o número/logs.`,
+            'error'
+          );
+        }
         await loadAllData();
       } else if (action === 'confirm') {
         if (!confirm(`Confirmar pagamento Pix da OS ${osCode} (${booking.Cliente_Nome}) e disparar Agenda + Notificações?`)) return;
@@ -1594,6 +1608,8 @@
     $('new-booking-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       $('mb-error').classList.add('hidden');
+      const submitBtn = $('mb-submit-btn');
+      if (submitBtn) submitBtn.disabled = true;
       const fd = new FormData(e.target);
       const payload = {
         clienteNome: String(fd.get('clienteNome') || '').trim(),
@@ -1627,6 +1643,8 @@
       } catch (err) {
         $('mb-error').textContent = err.message || 'Erro ao criar agendamento.';
         $('mb-error').classList.remove('hidden');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -1634,6 +1652,8 @@
     $('edit-booking-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       $('eb-error').classList.add('hidden');
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       const osCode = $('eb-os-code').value;
       const payload = {
         data: $('eb-date').value,
@@ -1655,6 +1675,8 @@
       } catch (err) {
         $('eb-error').textContent = err.message || 'Erro ao atualizar OS.';
         $('eb-error').classList.remove('hidden');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -1703,6 +1725,8 @@
     // Coupons tab
     $('coupon-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       const payload = {
         codigo: $('coupon-code').value.trim().toUpperCase(),
         tipo: $('coupon-type').value,
@@ -1721,6 +1745,8 @@
         await loadAllData();
       } catch (err) {
         showToast(err.message || 'Erro ao salvar cupom.', 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
     $('reset-coupon-form-btn').addEventListener('click', () => {
@@ -1780,7 +1806,15 @@
           method: 'POST',
           body: JSON.stringify({}),
         });
-        showToast(`☀️ Resumo enviado para ${res.sentCount} lavador(es)!`);
+        const failed = (res.results || []).filter((r) => r.status === 'error' || r.status === 'no_phone');
+        if (res.sentCount > 0 && failed.length === 0) {
+          showToast(`☀️ Resumo enviado para ${res.sentCount} lavador(es)!`);
+        } else if (res.sentCount > 0) {
+          showToast(`☀️ Enviado para ${res.sentCount} lavador(es), mas ${failed.length} falharam. Verifique os telefones.`, 'error');
+        } else {
+          const reason = failed[0]?.error || 'Nenhum lavador ativo com WhatsApp válido recebeu o envio.';
+          showToast(`⚠️ Falha ao enviar resumo: ${reason}`, 'error');
+        }
       } catch (err) {
         showToast(err.message || 'Erro ao disparar resumo diário.', 'error');
       }
@@ -1804,7 +1838,17 @@
             method: 'POST',
             body: JSON.stringify({ idMoto }),
           });
-          showToast(`☀️ Agenda de hoje enviada para ${idMoto} (${res.sentCount} envio)!`);
+          const item = (res.results || [])[0];
+          if (res.sentCount > 0) {
+            showToast(`☀️ Agenda de hoje enviada para ${idMoto}!`);
+          } else {
+            const reason =
+              item?.error ||
+              (item?.status === 'no_phone'
+                ? 'Lavador sem WhatsApp cadastrado.'
+                : 'Lavador inativo ou sem WhatsApp válido.');
+            showToast(`⚠️ Não foi possível enviar para ${idMoto}: ${reason}`, 'error');
+          }
         } catch (err) {
           showToast(err.message || 'Erro ao enviar agenda.', 'error');
         }
@@ -1847,6 +1891,8 @@
     $('washer-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       $('wf-error').classList.add('hidden');
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       const payload = {
         ID_Moto: $('wf-id-moto').value.trim() || undefined,
         Nome: $('wf-nome').value.trim(),
@@ -1870,6 +1916,8 @@
       } catch (err) {
         $('wf-error').textContent = err.message || 'Erro ao salvar lavador.';
         $('wf-error').classList.remove('hidden');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
